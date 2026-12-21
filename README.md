@@ -155,8 +155,9 @@ Sending `SETTING_CHANGE` (`0x01`) alone does not disable LE Audio on FW 2.3.1. `
 
 | Action | TX Sequence | Earbud Prompt (RX) | Confirm (TX) | Result |
 | --- | --- | --- | --- | --- |
-| Standalone write | `48 0C 00 00` | (none) | (none) | ACK only; setting stays `47 0C 01` |
-| **LE Audio ON** | `94 00 00` -> `48 0C 00 00` | `99 00 2D 01` | `98 00 2D 01` | `49 0C 00` (ON), advertising `flag=0x04` (no RSI) |
+| **LE Audio ON (direct)** | `48 0C 00 01` | (none) | (none) | Direct enable (`SETTING_CHANGE=0x01`) used by Sony Light for XM4 |
+| **LE Audio ON (confirmed)** | `94 00 00` -> `48 0C 00 00` | `99 00 2D 01` | `98 00 2D 01` | `49 0C 00` (ON), advertising `flag=0x04` (no RSI) |
+| Standalone `0x00` write | `48 0C 00 00` | (none) | (none) | ACK only; setting stays `47 0C 01` |
 | **LE Audio OFF** | `94 00 00` -> `48 0C 01 00` | `99 00 2C 01` | `98 00 2C 01` | `49 0C 01` (OFF), Classic restored |
 | Failing OFF write | `94 00 00` -> `48 0C 01 01` | (none) | (none) | Setting stays `47 0C 00` (ON) |
 
