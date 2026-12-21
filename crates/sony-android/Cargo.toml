@@ -1,0 +1,21 @@
+[package]
+name = "sony-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "sony_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+sony-mdr-core = { path = "../sony-mdr-core" }
+sony-ui = { path = "../sony-ui" }
+egui.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+log.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+android-activity = { version = "0.6", features = ["native-activity"] }
+jni = "0.21"

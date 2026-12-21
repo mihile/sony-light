@@ -1,0 +1,11 @@
+[package]
+name = "sony-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sony-mdr-core = { path = "../sony-mdr-core" }
+egui.workspace = true
+eframe.workspace = true
+log.workspace = true

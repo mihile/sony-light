@@ -1,0 +1,5 @@
+config SOC_XM4_LAB
+    bool
+
+config SOC
+    default "xm4_lab" if SOC_XM4_LAB

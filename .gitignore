@@ -1,0 +1,44 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Android / Gradle build outputs & local config
+/android/local.properties
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/app/build/
+/android/app/src/main/jniLibs/**/*.so
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Python cache
+**/__pycache__/
+*.py[cod]
+
+# Binary / firmware / archive artifacts
+*.so
+*.dll
+*.exe
+*.pdb
+*.lib
+*.a
+*.o
+*.elf
+*.bin
+*.fota
+*.zip
+
+# Logs & local secrets
+*.log
+*.jsonl
+.env
+.env.*
+
+# Scratch / OS metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+/tools/

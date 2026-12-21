@@ -1,0 +1,18 @@
+    XX:XX:XX:XX:BC:66(Public ) => XX:XX:XX:XX:BC:66(Random ) [  LE  ] [0x240404] [Pairing Algorithm BR/EDR: N/A LE: 3] [ACL BR/EDR:N LE:Y] [ Encryption status(BR/EDR): N/A LE: EncryptionStatus{keySize=16, algorithm=2]] WF-1000XM4(LE Audio)_L
+    XX:XX:XX:XX:8C:FA(Public ) => XX:XX:XX:XX:8C:FA(Random ) [  LE  ] [0x240404] [Pairing Algorithm BR/EDR: N/A LE: 3] [ACL BR/EDR:N LE:Y] [ Encryption status(BR/EDR): N/A LE: EncryptionStatus{keySize=16, algorithm=2]] WF-1000XM4(LE Audio)_R
+    mActiveAudioOutDevice: XX:XX:XX:XX:8C:FA
+  Active group (gID): 2
+::le_audio  2026-12-19 23:16:20.862 ASE_NOTIF      GID 2    ASE_ID 1: STREAMING (0x04)                  : xx:xx:xx:xx:8c:fa      curr: ENABLING (0x03)
+::le_audio  2026-12-19 23:16:20.965 ASE_NOTIF      GID 2    ASE_ID 1: STREAMING (0x04)                  : xx:xx:xx:xx:bc:66      curr: ENABLING (0x03)
+::le_audio  2026-12-19 23:16:20.965 SM             GID 2    STATE CHANGED                               : 00:00:00:00:00:00      ENABLING (0x03)->STREAMING (0x04)
+shim::btm  2026-12-19 23:16:20.820 ISO    CIS established event    : xx:xx:xx:xx:8c:fa cis_handle:0x0004 status:HCI_SUCCESS flags:0x1
+shim::btm  2026-12-19 23:16:20.924 ISO    CIS established event    : xx:xx:xx:xx:bc:66 cis_handle:0x0005 status:HCI_SUCCESS flags:0x1
+12-19 23:16:01.421--[LEA_CSIP] OnDeviceAvailable device : xx:xx:xx:xx:8c:fa, group_id :2, group_size : 2
+12-19 23:16:01.756--[LEA_CSIP] OnDeviceAvailable device : xx:xx:xx:xx:bc:66, group_id :2, group_size : 2
+12-19 23:16:20.501--LEAD-ConfigureAses Comp, g_id 2 context_type 8 (Two-OneChan-SnkAse-Lc3_48_2_Low_Latency)
+12-19 23:16:21.434  9051 10016 I XMCheck : frames=24960 route=WF-1000XM4(LE Audio)_R 26
+12-19 23:16:22.435  9051 10016 I XMCheck : frames=72960 route=WF-1000XM4(LE Audio)_R 26
+12-19 23:16:23.436  9051 10016 I XMCheck : frames=120960 route=WF-1000XM4(LE Audio)_R 26
+12-19 23:16:24.436  9051 10016 I XMCheck : frames=168960 route=WF-1000XM4(LE Audio)_R 26
+12-19 23:16:25.437  9051 10016 I XMCheck : frames=216960 route=WF-1000XM4(LE Audio)_R 26
+12-19 23:16:26.438  9051 10016 I XMCheck : frames=264960 route=WF-1000XM4(LE Audio)_R 26

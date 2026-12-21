@@ -1,0 +1,2 @@
+config BOARD_XM4_LAB
+    select SOC_XM4_LAB

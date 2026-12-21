@@ -1,0 +1,102 @@
+package com.sonylight.app
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class StreamHealthTest {
+    private val left = Bud("00:12:34:56:AA:01", 7, true)
+    private val right = Bud("00:12:34:56:AA:02", 7, true)
+    private val pair = listOf(right, left)
+    private val off = "false sink 255 / 65535 0 0 0 IDLE (0x00) IDLE (0x00) IDLE (0x00)"
+    private val on = "true sink 1 / 3 120 20 5 STREAMING (0x04) CONNECTED (0x02) CONFIGURED (0x02)"
+    private fun ear(side: String, suffix: String, state: String) = """
+        ● Device [xx:xx:xx:xx:aa:$suffix]: CONNECTED (0x01), Encrypted
+        Audio Locations: Sink= $side, Source= $side
+        == ASEs (3):
+        id | active | dir | state | cis_state | data_path_state
+        1 $state
+        2 $off
+        3 false source 255 / 65535 0 0 0 IDLE (0x00) IDLE (0x00) IDLE (0x00)
+    """
+    private fun dump(l: String = off, r: String = on) = """
+        ASE_NOTIF STREAMING
+        == Active Groups:
+        ■ Group (gID): 7, Enabled, Active (confirmed)
+        Current state: STREAMING (0x04), target state: STREAMING (0x04), cig state: CREATED
+        Num of devices: 2 (2 connected)
+        Configuration context type: MEDIA
+        ${ear("right", "02", r)}
+        ${ear("left", "01", l)}
+        ● PACS [xx:xx:xx:xx:aa:02]:
+    """
+    private fun parse(s: String) = StreamHealth.parse(s.lineSequence(), pair)
+
+    @Test fun bothConnectedOneStream() {
+        assertEquals(left.address, parse(dump())?.missing)
+        assertEquals(right.address, parse(dump(on, off))?.missing)
+        assertTrue(parse(dump(on,on))!!.stereo)
+        assertNull(parse(dump(off,off))?.missing)
+    }
+    @Test fun staleHistoryWrongDeviceOrGroup() {
+        assertNull(parse(dump().replace("Active Groups:", "History:")))
+        assertNull(parse(dump().replace("aa:01", "ab:01")))
+        assertNull(parse(dump().replace("gID): 7", "gID): 8")))
+        assertNull(StreamHealth.parse(dump().lineSequence(), listOf(left, right.copy(connected=false))))
+    }
+    @Test fun missingRowAndUnknownStateFailClosed() {
+        assertNull(parse(dump().substringBeforeLast("3 false")))
+        assertNull(parse(dump().replace("== ASEs (3)", "== ASEs (4)")))
+        assertNull(parse(dump().replace("CONFIGURED", "UNKNOWN")))
+        assertNull(parse(dump().replace("IDLE", "ENABLING")))
+    }
+    @Test fun callsStopsAndReleasesNeverTrigger() {
+        assertNull(parse(dump().replace("MEDIA", "CONVERSATIONAL"))?.missing)
+        assertNull(parse(dump().replace("target state: STREAMING", "target state: IDLE"))?.missing)
+        assertNull(parse(dump().replace("2 connected", "1 connected"))?.missing)
+    }
+    @Test fun twoConsecutiveSamplesAndAbortOnPause() {
+        val policy = StreamPolicy()
+        val single = parse(dump())
+        assertNull(policy.observe(100, single))
+        assertNull(policy.observe(4099, single))
+        assertNull(policy.observe(4100, null))
+        assertNull(policy.observe(4200, single))
+        assertEquals(left.address, policy.observe(8200, single))
+        assertNull(policy.observe(8300, parse(dump(on,off))))
+        assertNull(policy.observe(40000, single))
+    }
+    @Test fun failedRepairIsNotRepeatedUntilStereoRecovers() {
+        val policy = StreamPolicy()
+        val single = parse(dump())
+        val stereo = parse(dump(on,on))
+        policy.markAttempted(left.address)
+        assertNull(policy.observe(1, single))
+        assertNull(policy.observe(5000, single))
+        policy.observe(6000, stereo)
+        policy.observe(12000, stereo)
+        policy.observe(15000, single)
+        assertEquals(left.address, policy.observe(19000, single))
+    }
+
+    @Test fun failedLeftAttemptDoesNotBlockRightOrRepeatLeft() {
+        val policy = StreamPolicy()
+        policy.markAttempted(left.address)
+        val missingRight = parse(dump(on, off))
+        assertNull(policy.observe(100000, missingRight))
+        assertEquals(right.address, policy.observe(104100, missingRight))
+        policy.markAttempted(right.address)
+        policy.observe(200000, parse(dump()))
+        assertNull(policy.observe(205000, parse(dump())))
+    }
+
+    @Test fun isolatedHealthySamplesDoNotRearmAfterAnOutage() {
+        val policy = StreamPolicy()
+        policy.markAttempted(left.address)
+        val healthy = parse(dump(on, on))
+        policy.observe(100, healthy)
+        policy.observe(30100, healthy)
+        assertTrue(policy.verifying)
+        policy.observe(34300, healthy)
+        assertFalse(policy.verifying)
+    }
+}

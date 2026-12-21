@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sony-mdr-core",
+    "crates/sony-ui",
+    "crates/sony-desktop",
+    "crates/sony-android",
+]
+default-members = [
+    "crates/sony-mdr-core",
+    "crates/sony-ui",
+    "crates/sony-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Sony Light"]
+
+[workspace.dependencies]
+log = "0.4"
+thiserror = "2"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+egui = "0.31"

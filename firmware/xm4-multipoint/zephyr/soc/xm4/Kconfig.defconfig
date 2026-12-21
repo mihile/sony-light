@@ -1,0 +1,7 @@
+if SOC_XM4_LAB
+# Lab assumptions only. Do not use as real clock or interrupt settings.
+config SYS_CLOCK_HW_CYCLES_PER_SEC
+    default 26000000
+config NUM_IRQS
+    default 64
+endif

@@ -1,0 +1,2157 @@
+//! Shared Rust egui application (`SonyLightApp`) in authentic Sony | Sound Connect style.
+
+pub mod panels;
+mod shortcuts;
+pub mod theme;
+
+pub use shortcuts::Shortcuts;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Color32, CornerRadius, RichText, Stroke, Vec2};
+use sony_mdr_core::*;
+
+use crate::panels::ActiveTab;
+use crate::theme::{
+    action_button, card, centered_button, draw_device_emblem, hairline, sony_checkbox, spec_tag,
+    BG_CANVAS, DIVIDER, SONY_BLUE, SONY_BRONZE, SONY_LOW_RED, SURFACE_CARD, SURFACE_CONTROL,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+
+const XM4_LE_LIMIT_HEADER: &str = "LE 오디오를 켜면 다음 기능이 제한됩니다.";
+const XM4_LE_LIMIT_ITEMS: [&str; 2] = [
+    "2대 기기 동시 연결(멀티포인트) 사용 불가",
+    "LE 오디오 연결 중에는 노이즈 캔슬링, EQ 등 설정 변경 불가",
+];
+
+fn list_item_row(
+    ui: &mut egui::Ui,
+    marker: &str,
+    marker_w: f32,
+    text: &str,
+    size: f32,
+    color: Color32,
+) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (marker_rect, _) =
+            ui.allocate_exact_size(Vec2::new(marker_w, size * 1.3), egui::Sense::hover());
+        ui.painter().text(
+            egui::pos2(marker_rect.left(), marker_rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            marker,
+            egui::FontId::proportional(size),
+            color,
+        );
+        let text_w = ui.available_width().max(80.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_width(text_w);
+                ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).wrap());
+            },
+        );
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NoticePrefs {
+    pub hide_xm4_le_pairing: bool,
+    pub hide_xm4_le_switch: bool,
+}
+
+impl NoticePrefs {
+    pub fn any_hidden(self) -> bool {
+        self.hide_xm4_le_pairing || self.hide_xm4_le_switch
+    }
+
+    pub fn to_bitmask(self) -> u32 {
+        (self.hide_xm4_le_pairing as u32) | ((self.hide_xm4_le_switch as u32) << 1)
+    }
+
+    pub fn from_bitmask(mask: u32) -> Self {
+        Self {
+            hide_xm4_le_pairing: (mask & 1) != 0,
+            hide_xm4_le_switch: (mask & 2) != 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopPrefs {
+    pub close_to_tray: bool,
+    pub start_with_windows: bool,
+    pub shortcuts: Shortcuts,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            start_with_windows: false,
+            shortcuts: Shortcuts::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCommand {
+    Show,
+    Quit,
+}
+
+/// Wake the UI after queuing data.
+pub struct UiSender<T> {
+    tx: std::sync::mpsc::Sender<T>,
+    ctx: Option<egui::Context>,
+}
+
+impl<T> UiSender<T> {
+    pub fn channel(ctx: Option<egui::Context>) -> (Self, std::sync::mpsc::Receiver<T>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Self { tx, ctx }, rx)
+    }
+
+    pub fn send(&self, event: T) -> Result<(), std::sync::mpsc::SendError<T>> {
+        self.tx.send(event)?;
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        Ok(())
+    }
+}
+
+/// Bluetooth may keep polling for hours while the tray window or phone UI
+/// is asleep. Keep one snapshot, not a queue of every intermediate reading.
+pub enum DeviceEvent {
+    Updated(Arc<DeviceState>),
+    Disconnected(Option<String>),
+}
+
+#[derive(Clone, Default)]
+pub struct DeviceReceiver(Arc<Mutex<Option<DeviceEvent>>>);
+
+impl DeviceReceiver {
+    pub fn take(&self) -> Option<DeviceEvent> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+pub struct DeviceSender {
+    slot: DeviceReceiver,
+    last: Option<Arc<DeviceState>>,
+    ctx: Option<egui::Context>,
+}
+
+impl DeviceSender {
+    pub fn channel(ctx: Option<egui::Context>) -> (Self, DeviceReceiver) {
+        let slot = DeviceReceiver::default();
+        (
+            Self {
+                slot: slot.clone(),
+                last: None,
+                ctx,
+            },
+            slot,
+        )
+    }
+
+    pub fn publish(&mut self, state: &DeviceState) {
+        if self.last.as_deref() == Some(state) {
+            return;
+        }
+        let snapshot = Arc::new(state.clone());
+        self.last = Some(snapshot.clone());
+        self.replace(DeviceEvent::Updated(snapshot));
+    }
+
+    // Disconnect is terminal and supersedes any unread state.
+    pub fn disconnect(self, error: Option<String>) {
+        self.replace(DeviceEvent::Disconnected(error));
+    }
+
+    fn replace(&self, event: DeviceEvent) {
+        let wake = self.slot.0.lock().unwrap().replace(event).is_none();
+        if wake {
+            if let Some(ctx) = &self.ctx {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioRoute {
+    Auto,
+    /// Change the audio transport without changing the stored LE setting.
+    Classic,
+    DisableLe,
+    #[cfg(target_os = "android")]
+    LePairing,
+    Lc3,
+}
+
+struct HeaderCodec<'a> {
+    active: &'a str,
+}
+
+impl<'a> HeaderCodec<'a> {
+    fn from_state(state: &'a DeviceState) -> Option<Self> {
+        if !state.connected {
+            return None;
+        }
+        let active = state.audio_codec.split_whitespace().next()?;
+        Some(Self { active })
+    }
+
+    fn width(&self) -> f32 { theme::CODEC_SLOT }
+
+    fn draw(&self, ui: &mut egui::Ui) {
+        theme::spec_tag(ui, self.active);
+    }
+}
+
+pub trait SonyBackend {
+    fn refresh_devices(&mut self);
+    fn is_refreshing(&self) -> bool {
+        false
+    }
+    fn devices(&self) -> &[BluetoothDeviceEntry];
+    fn connect(&mut self, device: &BluetoothDeviceEntry);
+    fn connect_route(&mut self, device: &BluetoothDeviceEntry, _route: AudioRoute) {
+        self.connect(device);
+    }
+    fn disconnect(&mut self);
+    fn send_action(&mut self, action: DeviceAction);
+    fn poll(&mut self) -> bool;
+    fn state(&self) -> &DeviceState;
+    fn is_connecting(&self) -> bool;
+    fn last_error(&self) -> Option<&str>;
+    fn clear_error(&mut self);
+    fn open_stream_recovery(&self) {}
+    fn xm4_needs_pairing(&self) -> bool { false }
+    fn take_xm4_pairing_notice(&mut self) -> bool { false }
+    fn open_bluetooth_settings(&self) {}
+    fn set_egui_ctx(&mut self, _ctx: egui::Context) {}
+    fn desktop_prefs(&self) -> Option<DesktopPrefs> {
+        None
+    }
+    fn update_desktop_prefs(&mut self, _prefs: DesktopPrefs) {}
+    fn notice_prefs(&self) -> NoticePrefs {
+        NoticePrefs::default()
+    }
+    fn update_notice_prefs(&mut self, _prefs: NoticePrefs) {}
+    fn set_in_tray(&mut self, _hidden: bool) {}
+    fn take_window_command(&mut self) -> Option<WindowCommand> {
+        None
+    }
+}
+
+/// Track the request separately from the source actually reported by the headset.
+struct PlaybackRequest {
+    target: String,
+    started: Instant,
+    previous_error: bool,
+}
+
+impl PlaybackRequest {
+    fn update(&mut self, mp: &MultipointState, elapsed: Duration) -> Option<String> {
+        let Some(dev) = mp
+            .devices
+            .iter()
+            .find(|d| d.mac == self.target && d.connected)
+        else {
+            return Some("전환할 기기의 연결이 끊겼습니다.".into());
+        };
+        if dev.is_playback_device {
+            return Some(format!("{} 기기를 재생 대상으로 선택했습니다.", dev.name));
+        }
+        // On a retry the first UI frame can still contain the preceding failure.
+        if mp.last_switch_error && !self.previous_error {
+            return Some("재생을 전환하지 못했습니다.".into());
+        }
+        self.previous_error = mp.last_switch_error;
+        if elapsed >= Duration::from_secs(6) {
+            return Some("재생 전환을 확인하지 못했습니다.".into());
+        }
+        None
+    }
+}
+
+/// Smooth Android-style kinetic fling inertia for egui ScrollArea.
+#[derive(Default)]
+struct MobileFling {
+    dragging: bool,
+    last_y: Option<f32>,
+    last_move_t: f64,
+    track_vel: f32,
+    glide_vel: f32,
+}
+
+impl MobileFling {
+    fn reset(&mut self) {
+        self.dragging = false;
+        self.last_y = None;
+        self.track_vel = 0.0;
+        self.glide_vel = 0.0;
+    }
+
+    fn update(&mut self, ctx: &egui::Context, viewport: egui::Rect) -> f32 {
+        let (down, pressed, released, pos, now, dt) = ctx.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos(),
+                i.time,
+                i.stable_dt.clamp(0.001, 0.05),
+            )
+        });
+
+        if pressed {
+            self.glide_vel = 0.0;
+            if pos.is_some_and(|p| viewport.contains(p)) {
+                self.dragging = true;
+                self.last_y = pos.map(|p| p.y);
+                self.last_move_t = now;
+                self.track_vel = 0.0;
+            }
+        }
+
+        if down && self.dragging {
+            if let Some(p) = pos {
+                if let Some(prev_y) = self.last_y {
+                    let dy = p.y - prev_y;
+                    let move_dt = (now - self.last_move_t) as f32;
+                    if dy.abs() > 0.25 && move_dt > 0.0005 {
+                        let inst_vel = (dy / move_dt).clamp(-3600.0, 3600.0);
+                        self.track_vel = self.track_vel * 0.45 + inst_vel * 0.55;
+                        self.last_y = Some(p.y);
+                        self.last_move_t = now;
+                    } else if (now - self.last_move_t) > 0.09 {
+                        self.track_vel = 0.0;
+                    }
+                } else {
+                    self.last_y = Some(p.y);
+                    self.last_move_t = now;
+                }
+            }
+            return 0.0;
+        }
+
+        if released && self.dragging {
+            self.dragging = false;
+            self.last_y = None;
+            if (now - self.last_move_t) < 0.09 && self.track_vel.abs() > 90.0 {
+                self.glide_vel = self.track_vel;
+            }
+            self.track_vel = 0.0;
+        }
+
+        if self.glide_vel.abs() > 12.0 {
+            let delta = self.glide_vel * dt;
+            // Smooth ~0.9s deceleration curve similar to Android OverScroller.
+            self.glide_vel *= 0.04_f32.powf(dt);
+            ctx.request_repaint();
+            delta
+        } else {
+            self.glide_vel = 0.0;
+            0.0
+        }
+    }
+}
+
+pub struct SonyLightApp<B: SonyBackend> {
+    backend: B,
+    active_tab: ActiveTab,
+    tab_changed_at: Option<f64>,
+    mobile_fling: MobileFling,
+    playback_request: Option<PlaybackRequest>,
+    show_app_settings: bool,
+    recording: Option<usize>,
+    confirm_power_off: bool,
+    confirm_unpair: Option<PairedDevice>,
+    show_xm4_pairing_notice: bool,
+    xm4_setup_device: Option<BluetoothDeviceEntry>,
+    xm4_first_setup: bool,
+    xm4_pairing_dont_show: bool,
+    confirm_xm4_le_switch: bool,
+    xm4_le_switch_dont_show: bool,
+    prev_le_audio_pending: Option<bool>,
+    removing: Option<(String, Instant, bool)>,
+    force_quit: bool,
+    initialized: bool,
+    next_scan: Option<Instant>,
+    hide_on_boot_frames: u8,
+    mobile_top_inset: f32,
+    toast: Option<(String, Instant)>,
+}
+
+impl<B: SonyBackend> SonyLightApp<B> {
+    pub fn new(backend: B, mobile_top_inset: f32) -> Self {
+        Self::new_with_hidden(backend, mobile_top_inset, false)
+    }
+
+    pub fn new_with_hidden(backend: B, mobile_top_inset: f32, start_hidden: bool) -> Self {
+        Self {
+            backend,
+            active_tab: ActiveTab::Sound,
+            tab_changed_at: None,
+            mobile_fling: MobileFling::default(),
+            playback_request: None,
+            show_app_settings: false,
+            recording: None,
+            confirm_power_off: false,
+            confirm_unpair: None,
+            show_xm4_pairing_notice: false,
+            xm4_setup_device: None,
+            xm4_first_setup: false,
+            xm4_pairing_dont_show: false,
+            confirm_xm4_le_switch: false,
+            xm4_le_switch_dont_show: false,
+            prev_le_audio_pending: None,
+            removing: None,
+            force_quit: false,
+            initialized: false,
+            next_scan: None,
+            hide_on_boot_frames: if start_hidden { 3 } else { 0 },
+            mobile_top_inset,
+            toast: None,
+        }
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+}
+
+impl<B: SonyBackend> eframe::App for SonyLightApp<B> {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render(ctx);
+    }
+}
+
+impl<B: SonyBackend> SonyLightApp<B> {
+    fn render(&mut self, ctx: &egui::Context) {
+        if !self.initialized {
+            theme::setup_fonts_and_style(ctx);
+            self.backend.set_egui_ctx(ctx.clone());
+            if !self.backend.is_connecting() {
+                self.backend.refresh_devices();
+                self.next_scan = Some(Instant::now() + Duration::from_secs(4));
+            }
+            self.initialized = true;
+        }
+
+        // Handle commands coming from the Windows system tray
+        while let Some(wcmd) = self.backend.take_window_command() {
+            match wcmd {
+                WindowCommand::Show => {
+                    self.backend.set_in_tray(false);
+                    self.hide_on_boot_frames = 0;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                WindowCommand::Quit => {
+                    self.force_quit = true;
+                    self.backend.disconnect();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // eframe shows the window after frame 1 even with with_visible(false);
+        // keep re-hiding across the initial frames when launched via `--tray`.
+        if self.hide_on_boot_frames > 0 {
+            self.hide_on_boot_frames -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint();
+        }
+
+        // Intercept X button close -> minimize cleanly to system tray when enabled
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
+            if self
+                .backend
+                .desktop_prefs()
+                .is_some_and(|p| p.close_to_tray)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.recording = None;
+                self.confirm_unpair = None;
+                self.backend.set_in_tray(true);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+        }
+
+        let had_control = self.backend.state().connected && !self.backend.state().audio_only;
+        self.backend.poll();
+        if self.backend.take_xm4_pairing_notice() {
+            self.xm4_first_setup = false;
+            self.xm4_pairing_dont_show = false;
+            self.show_xm4_pairing_notice = !self.backend.notice_prefs().hide_xm4_le_pairing;
+            if !self.show_xm4_pairing_notice {
+                self.show_toast("LE 오디오가 켜졌습니다. 블루투스 설정에서 오른쪽(R)부터 등록하세요.");
+            }
+        }
+        let standby = !self.backend.state().connected || self.backend.state().audio_only;
+        if standby {
+            self.confirm_unpair = None;
+            if self.xm4_setup_device.is_none() {
+                self.confirm_xm4_le_switch = false;
+            }
+            self.prev_le_audio_pending = None;
+            self.removing = None;
+            self.playback_request = None;
+        } else {
+            let (le_pending, le_failed, le_audio, is_xm4) = {
+                let st = self.backend.state();
+                (
+                    st.le_audio_pending,
+                    st.le_audio_failed,
+                    st.le_audio,
+                    normalize_sony_name(&st.model_name).eq_ignore_ascii_case("WF-1000XM4"),
+                )
+            };
+            if let Some(prev_target) = self.prev_le_audio_pending {
+                if le_pending.is_none() && !le_failed && le_audio == Some(prev_target)
+                    && !self.backend.state().model_name.eq_ignore_ascii_case("WF-1000XM6") {
+                    self.show_toast(if prev_target {
+                        "LE 오디오가 켜졌습니다."
+                    } else {
+                        "LE 오디오가 꺼졌습니다."
+                    });
+                }
+            }
+            self.prev_le_audio_pending = le_pending;
+
+            if is_xm4 && le_pending.is_none() && !le_failed && le_audio == Some(true)
+                && self.xm4_first_setup && self.backend.xm4_needs_pairing() {
+                self.xm4_first_setup = false;
+                self.show_xm4_pairing_notice = !self.backend.notice_prefs().hide_xm4_le_pairing;
+            }
+
+            if let Some(request) = &mut self.playback_request {
+                let elapsed = request.started.elapsed();
+                if let Some(message) = request.update(&self.backend.state().multipoint, elapsed) {
+                    self.playback_request = None;
+                    self.show_toast(message);
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs(6).saturating_sub(elapsed));
+                }
+            }
+        }
+
+        // Discovery only observes the OS. A host must explicitly ask for MDR
+        // control each time, even when music remains connected.
+        if !self.force_quit && standby && !self.backend.is_connecting() {
+            if had_control || self.next_scan.is_none_or(|next| next <= Instant::now()) {
+                self.backend.refresh_devices();
+                self.next_scan = Some(Instant::now() + Duration::from_secs(4));
+            }
+            if let Some(next) = self.next_scan {
+                ctx.request_repaint_after(next.saturating_duration_since(Instant::now()));
+            }
+        }
+
+        if let Some((_, at)) = &self.toast {
+            if at.elapsed() > Duration::from_secs(2) {
+                self.toast = None;
+            }
+        }
+
+        // Workers wake egui on data. Keep a slow safety poll for resumed/hidden windows.
+        if self.backend.state().connected
+            || self.backend.is_connecting()
+            || self.backend.is_refreshing()
+        {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        let mut pending_actions = Vec::new();
+        let mut new_toast: Option<String> = None;
+        if let Some((mac, started, refreshed)) = self.removing.as_mut() {
+            let mp = &self.backend.state().multipoint;
+            if mp.route_received && !mp.devices.iter().any(|d| d.mac == *mac) {
+                self.removing = None;
+                new_toast = Some("페어링을 삭제했습니다.".into());
+            } else if started.elapsed() >= Duration::from_secs(8) {
+                self.removing = None;
+                new_toast = Some("페어링 삭제를 확인하지 못했습니다.".into());
+            } else if !*refreshed && started.elapsed() >= Duration::from_secs(2) {
+                *refreshed = true;
+                pending_actions.push(DeviceAction::RefreshMultipoint);
+            }
+        }
+
+        let le_audio_locked =
+            self.backend.state().le_audio_bridge && !self.backend.state().le_audio_live;
+        let modal_open = self.confirm_unpair.is_some()
+            || self.confirm_xm4_le_switch
+            || self.show_xm4_pairing_notice;
+        let mut updated_prefs = None;
+        if let Some(mut prefs) = self.backend.desktop_prefs() {
+            if let Some(index) = self.recording {
+                if !self.show_app_settings || !ctx.input(|i| i.focused) {
+                    self.recording = None;
+                } else if let Some(key) = shortcuts::capture(ctx) {
+                    self.recording = None;
+                    prefs.shortcuts.assign(index, key);
+                    updated_prefs = Some(prefs);
+                }
+            } else if !modal_open && !self.show_app_settings && self.backend.state().connected
+                && !self.backend.state().audio_only && !ctx.wants_keyboard_input() {
+                if let Some((action, message)) = prefs.shortcuts.action(ctx, self.backend.state()) {
+                    if le_audio_locked {
+                        new_toast = Some("LE 오디오 상태에서는 설정을 변경할 수 없습니다.".into());
+                    } else {
+                        pending_actions.push(action);
+                        new_toast = Some(message.to_owned());
+                    }
+                }
+            }
+        }
+
+        if let Some(error) = self.backend.last_error().map(str::to_owned) {
+            self.backend.clear_error();
+            new_toast = Some(error);
+        }
+
+        let mut settings_anchor = egui::Pos2::ZERO;
+        let mut req_disconnect = false;
+        let mut req_refresh = false;
+        let mut req_connect = None;
+        let mut requested_route = None;
+        let mut request_xm4_le_switch = false;
+        let mut reset_notices = false;
+        let current_notice_prefs = self.backend.notice_prefs();
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(16, 14)),
+            )
+            .show(ctx, |ui| {
+                if self.mobile_top_inset > 0.0 {
+                    ui.add_space(self.mobile_top_inset);
+                }
+
+                // Sony minimalist device header
+                ui.horizontal(|ui| {
+                    if self.backend.state().connected && ui.available_width() >= 320.0 {
+                        let is_tws = self
+                            .backend
+                            .state()
+                            .model_name
+                            .to_ascii_uppercase()
+                            .starts_with("WF-")
+                            || self.backend.state().battery.left.is_some();
+                        draw_device_emblem(ui, is_tws);
+                        ui.add_space(4.0);
+                    }
+
+                    let controls_w = 136.0;
+                    let title_w = (ui.available_width() - controls_w).max(80.0);
+                    let compact = title_w < 210.0;
+                    let codec = HeaderCodec::from_state(self.backend.state());
+                    let codec_space = codec.as_ref().map_or(0.0, |c| c.width() + ui.spacing().item_spacing.x);
+                    let inline = title_w >= codec_space + if compact { 98.0 } else { 110.0 };
+                    ui.vertical(|ui| {
+                        ui.set_max_width(title_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().interact_size.y = 0.0;
+                            if self.backend.state().connected {
+                                let title = if self.backend.state().model_name.is_empty() {
+                                    "Sony Audio"
+                                } else {
+                                    self.backend.state().model_name.as_str()
+                                };
+                                ui.set_max_width(title_w);
+                                let label_w = if inline { title_w - codec_space } else { title_w };
+                                ui.scope(|ui| {
+                                    ui.set_max_width(label_w);
+                                    let name = RichText::new(title)
+                                        .size(if compact { 16.0 } else { 18.5 })
+                                        .strong()
+                                        .color(Color32::WHITE);
+                                    ui.add(egui::Label::new(name).truncate())
+                                        .on_hover_text(title);
+                                });
+                                if let Some(c) = codec.as_ref().filter(|_| inline) {
+                                    c.draw(ui);
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("SONY")
+                                        .size(18.0)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                                ui.label(RichText::new("LIGHT").size(18.0).color(SONY_BRONZE));
+                            }
+                        });
+
+                        if self.backend.state().connected {
+                            let control = if self.backend.state().audio_only {
+                                "제어 대기"
+                            } else {
+                                "제어 중"
+                            };
+                            let subtitle = if !self.backend.state().fw_version.is_empty() {
+                                format!("{} · v{}", control, self.backend.state().fw_version)
+                            } else {
+                                control.to_string()
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(subtitle).size(11.5).color(TEXT_MUTED))
+                                    .truncate(),
+                            );
+                            if let Some(c) = codec.as_ref().filter(|_| !inline) {
+                                c.draw(ui);
+                            }
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let settings = centered_button(
+                            ui,
+                            "설정",
+                            Vec2::new(52.0, 28.0),
+                            self.show_app_settings,
+                            SONY_BLUE,
+                            SURFACE_CONTROL,
+                            7.0,
+                            12.0,
+                        );
+                        settings_anchor = settings.rect.right_bottom();
+                        if settings.clicked() {
+                            self.show_app_settings = !self.show_app_settings;
+                            self.recording = None;
+                        }
+
+                        if self.backend.state().connected && !self.backend.state().audio_only {
+                            if centered_button(
+                                ui,
+                                "제어 해제",
+                                Vec2::new(68.0, 28.0),
+                                false,
+                                SONY_BLUE,
+                                SURFACE_CONTROL,
+                                7.0,
+                                12.0,
+                            )
+                            .clicked()
+                            {
+                                req_disconnect = true;
+                            }
+                        } else if centered_button(
+                            ui,
+                            if self.backend.is_refreshing() {
+                                "검색 중"
+                            } else {
+                                "새로고침"
+                            },
+                            Vec2::new(68.0, 28.0),
+                            false,
+                            SONY_BLUE,
+                            SURFACE_CONTROL,
+                            7.0,
+                            12.0,
+                        )
+                        .clicked()
+                            && !self.backend.is_refreshing()
+                        {
+                            req_refresh = true;
+                        }
+                    });
+                });
+
+                ui.add_space(if self.backend.state().audio_only { 4.0 } else { 12.0 });
+
+
+                if !self.backend.state().connected || self.backend.state().audio_only {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .animated(!cfg!(target_os = "android"))
+                        .show(ui, |ui| {
+                            self.draw_device_picker(ui, &mut req_connect);
+                        });
+                } else {
+                    panels::draw_battery_strip(
+                        ui,
+                        self.backend.state(),
+                        &mut pending_actions,
+                        &mut new_toast,
+                    );
+                    if self.backend.state().le_audio_bridge && self.backend.state().le_audio_syncing {
+                        ui.add_space(6.0);
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(20, 30, 44))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(46, 86, 138)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("LE 오디오 끄는 중…")
+                                            .size(12.0)
+                                            .color(SONY_BLUE),
+                                    );
+                                });
+                            });
+                    }
+                    ui.add_space(8.0);
+                    let previous = self.active_tab;
+                    panels::draw_tab_bar(ui, &mut self.active_tab);
+                    if previous != self.active_tab {
+                        self.tab_changed_at = Some(ctx.input(|i| i.time));
+                        self.mobile_fling.reset();
+                    }
+                    ui.add_space(12.0);
+
+                    let scroll_viewport = ui.available_rect_before_wrap();
+                    let fling_delta = if cfg!(target_os = "android") {
+                        self.mobile_fling.update(ctx, scroll_viewport)
+                    } else {
+                        0.0
+                    };
+
+                    egui::ScrollArea::vertical()
+                        .id_salt(("panel", self.active_tab as u8))
+                        .auto_shrink([false, false])
+                        .animated(!cfg!(target_os = "android"))
+                        .show(ui, |ui| {
+                            if fling_delta != 0.0 {
+                                ui.scroll_with_delta(egui::vec2(0.0, fling_delta));
+                            }
+                            if let Some(start) = self.tab_changed_at {
+                                let t =
+                                    ((ctx.input(|i| i.time) - start) / 0.15).clamp(0.0, 1.0) as f32;
+                                if t < 1.0 {
+                                    ui.multiply_opacity(1.0 - 0.38 * (1.0 - t).powi(3));
+                                    ctx.request_repaint();
+                                } else {
+                                    self.tab_changed_at = None;
+                                }
+                            }
+                            let st = self.backend.state();
+                            ui.add_enabled_ui(!st.le_audio_syncing, |ui| {
+                                ui.push_id(self.active_tab as u8, |ui| match self.active_tab {
+                                    ActiveTab::Sound => {
+                                        panels::draw_sound_tab(
+                                            ui,
+                                            st,
+                                            le_audio_locked,
+                                            &mut pending_actions,
+                                        );
+                                    }
+                                    ActiveTab::Connect => {
+                                        panels::draw_connect_tab(
+                                            ui,
+                                            self.playback_request
+                                                .as_ref()
+                                                .map(|r| r.target.as_str()),
+                                            &mut self.confirm_unpair,
+                                            self.removing.as_ref().map(|(mac, _, _)| mac.as_str()),
+                                            st,
+                                            le_audio_locked,
+                                            &mut request_xm4_le_switch,
+                                            &mut requested_route,
+                                            &mut pending_actions,
+                                            &mut new_toast,
+                                        );
+                                    }
+                                    ActiveTab::System => {
+                                        panels::draw_system_tab(
+                                            ui,
+                                            st,
+                                            le_audio_locked,
+                                            &mut self.confirm_power_off,
+                                            &mut pending_actions,
+                                        );
+                                    }
+                                });
+                            });
+                            ui.add_space(if self.mobile_top_inset > 0.0 {
+                                48.0
+                            } else {
+                                10.0
+                            });
+                        });
+                }
+            });
+
+        // Keep the underlying tab mounted. The modal backdrop absorbs outside
+        // clicks so dismissing the popover cannot change a device setting.
+        let id = egui::Id::new("app_settings_popover");
+        let progress = ctx.animate_bool_with_time_and_easing(
+            id.with("open"), self.show_app_settings, 0.18, egui::emath::easing::quadratic_out,
+        );
+        if self.show_app_settings || progress > 0.0 {
+            let screen = ctx.screen_rect();
+            let width = (screen.width() - 32.0).min(324.0);
+            let top = settings_anchor.y + 9.0;
+            let height = (screen.bottom() - top - 54.0).max(80.0);
+            let offset = Vec2::new(
+                settings_anchor.x - screen.right(),
+                top - screen.top() - 12.0 * (1.0 - progress),
+            );
+            let area = egui::Modal::default_area(id)
+                .anchor(Align2::RIGHT_TOP, offset)
+                .default_size(Vec2::new(width, height))
+                .fade_in(false);
+            let popup = egui::Modal::new(id)
+                .area(area)
+                .backdrop_color(Color32::from_black_alpha((86.0 * progress) as u8))
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.set_opacity(progress);
+                    ui.set_width(width);
+                    egui::Frame::NONE
+                        .fill(SURFACE_CARD)
+                        .corner_radius(CornerRadius::same(18))
+                        .stroke(Stroke::new(1.0, Color32::from_gray(64)))
+                        .shadow(egui::Shadow {
+                            offset: [0, 7], blur: 22, spread: 0,
+                            color: Color32::from_black_alpha(125),
+                        })
+                        .inner_margin(egui::Margin::symmetric(16, 14))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, true])
+                                .max_height(height)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("앱 설정").size(15.0).strong());
+                                    ui.add_space(10.0);
+                                    if let Some(prefs) = self.backend.desktop_prefs() {
+                                        let mut next = updated_prefs.unwrap_or(prefs);
+                                        panels::draw_desktop_options(ui, &mut next);
+                                        shortcuts::draw(ui, &mut next.shortcuts, &mut self.recording);
+                                        if next != prefs {
+                                            updated_prefs = Some(next);
+                                        }
+                                        ui.add_space(8.0);
+                                        hairline(ui);
+                                        ui.add_space(10.0);
+                                    }
+                                    panels::draw_notice_reset_row(ui, current_notice_prefs, &mut reset_notices);
+                                    if cfg!(target_os = "android") && (
+                                        self.backend.state().model_name.eq_ignore_ascii_case("WF-1000XM6")
+                                        || self.backend.devices().iter().any(|d| d.name.eq_ignore_ascii_case("WF-1000XM6"))
+                                    ) {
+                                        ui.add_space(10.0);
+                                        hairline(ui);
+                                        ui.add_space(10.0);
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_max_width((ui.available_width() - 72.0).max(90.0));
+                                                ui.label(RichText::new("연결 오류 복구").size(15.0).strong());
+                                                ui.label(
+                                                    RichText::new("한쪽 이어버드 소리 끊김을 감지해 재연결합니다.")
+                                                        .size(11.5)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if action_button(ui, "설정", false) {
+                                                    self.backend.open_stream_recovery();
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+                        });
+                });
+            if popup.should_close() {
+                self.show_app_settings = false;
+                self.recording = None;
+                ctx.request_repaint();
+            }
+        }
+
+        if matches!(req_connect, Some((_, AudioRoute::Lc3)))
+            && self.backend.xm4_needs_pairing() && !self.backend.notice_prefs().hide_xm4_le_switch {
+            self.xm4_setup_device = req_connect.take().map(|(dev, _)| dev);
+            request_xm4_le_switch = true;
+        }
+        if request_xm4_le_switch {
+            self.xm4_first_setup = self.backend.xm4_needs_pairing();
+            if self.xm4_first_setup && self.xm4_setup_device.is_none() {
+                self.xm4_setup_device = self
+                    .backend
+                    .devices()
+                    .iter()
+                    .find(|d| normalize_sony_name(&d.name).eq_ignore_ascii_case("WF-1000XM4"))
+                    .cloned();
+            }
+            if self.backend.notice_prefs().hide_xm4_le_switch {
+                if let Some(device) = self.xm4_setup_device.take() {
+                    req_connect = Some((device, AudioRoute::Lc3));
+                } else {
+                    pending_actions.push(DeviceAction::SetLeAudio(true));
+                }
+                new_toast = Some("LE 오디오를 켭니다.".to_string());
+            } else {
+                self.xm4_le_switch_dont_show = false;
+                self.confirm_xm4_le_switch = true;
+            }
+        }
+
+        let mut updated_notice_prefs: Option<NoticePrefs> = None;
+        if reset_notices {
+            updated_notice_prefs = Some(NoticePrefs::default());
+            new_toast = Some("숨긴 안내 팝업을 초기화했습니다.".to_string());
+        }
+
+        if self.confirm_xm4_le_switch {
+            let mut cancel = false;
+            let mut proceed = false;
+            let modal_w = (ctx.screen_rect().width() - 48.0).clamp(250.0, 310.0);
+            let modal = egui::Modal::new(egui::Id::new("confirm_xm4_le_switch"))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(SURFACE_CARD)
+                        .stroke(Stroke::new(1.0, DIVIDER))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(modal_w);
+                    ui.label(RichText::new("LE 오디오를 켤까요?").size(15.5).strong());
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if self.xm4_first_setup {
+                                "연결이 잠시 끊긴 뒤 오른쪽·왼쪽 등록 확인 창이 순서대로 뜹니다. 모두 ‘등록’을 눌러 주세요."
+                            } else {
+                                "설정이 바뀌는 동안 연결이 잠시 끊길 수 있습니다."
+                            })
+                            .size(12.5)
+                            .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(XM4_LE_LIMIT_HEADER)
+                                .size(12.5)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    for (idx, item) in XM4_LE_LIMIT_ITEMS.into_iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(4.0);
+                        }
+                        list_item_row(ui, "•", 10.0, item, 12.5, TEXT_SECONDARY);
+                    }
+                    ui.add_space(14.0);
+                    sony_checkbox(ui, &mut self.xm4_le_switch_dont_show, "다시 보지 않기");
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        proceed = centered_button(
+                            ui,
+                            "켜기",
+                            Vec2::new(76.0, 32.0),
+                            true,
+                            SONY_BLUE,
+                            SURFACE_CONTROL,
+                            8.0,
+                            13.0,
+                        )
+                        .clicked();
+                        cancel = action_button(ui, "취소", false);
+                    });
+                });
+            if proceed {
+                if self.xm4_le_switch_dont_show {
+                    let mut p = self.backend.notice_prefs();
+                    p.hide_xm4_le_switch = true;
+                    updated_notice_prefs = Some(p);
+                }
+                if let Some(device) = self.xm4_setup_device.take() {
+                    req_connect = Some((device, AudioRoute::Lc3));
+                } else {
+                    pending_actions.push(DeviceAction::SetLeAudio(true));
+                }
+                new_toast = Some("LE 오디오를 켭니다.".to_string());
+            }
+            if proceed || cancel || modal.should_close() {
+                if !proceed { self.xm4_first_setup = false; }
+                self.xm4_setup_device = None;
+                self.confirm_xm4_le_switch = false;
+            }
+        } else if self.show_xm4_pairing_notice {
+            let mut close = false;
+            let modal_w = (ctx.screen_rect().width() - 48.0).clamp(250.0, 310.0);
+            let modal = egui::Modal::new(egui::Id::new("xm4_pairing_notice"))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(SURFACE_CARD)
+                        .stroke(Stroke::new(1.0, DIVIDER))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(modal_w);
+                    ui.label(RichText::new("LE 오디오 페어링 모드 켜짐").size(15.5).strong());
+                    ui.add_space(10.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("이어버드를 자동으로 LE 오디오 페어링 모드로 전환했습니다.")
+                                .size(12.5)
+                                .color(TEXT_PRIMARY),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    for (idx, (num, step)) in [
+                        ("1.", "블루투스 설정에서 ‘WF-1000XM4(LE Audio)_R’을 먼저 등록하세요."),
+                        ("2.", "왼쪽이 자동으로 등록되지 않으면 ‘_L’도 등록하세요."),
+                        ("3.", "Sony Light로 돌아와 ‘제어하기’를 누른 뒤 연결 탭에서 LE 오디오를 켜세요."),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if idx > 0 {
+                            ui.add_space(5.0);
+                        }
+                        list_item_row(ui, num, 16.0, step, 12.5, TEXT_SECONDARY);
+                    }
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("한쪽만 등록되고 다른 쪽이 계속 실패하면 휴대폰 블루투스를 껐다 켠 뒤 다시 시도하세요. 목록에 안 보이면 양쪽 터치 센서를 약 5초간 누르세요.")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        sony_checkbox(ui, &mut self.xm4_pairing_dont_show, "다시 보지 않기");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            close = centered_button(
+                                ui,
+                                "블루투스 설정",
+                                Vec2::new(112.0, 32.0),
+                                true,
+                                SONY_BLUE,
+                                SURFACE_CONTROL,
+                                8.0,
+                                13.0,
+                            )
+                            .clicked();
+                        });
+                    });
+                });
+            if close || modal.should_close() {
+                if close { self.backend.open_bluetooth_settings(); }
+                if self.xm4_pairing_dont_show {
+                    let mut p = self.backend.notice_prefs();
+                    p.hide_xm4_le_pairing = true;
+                    updated_notice_prefs = Some(p);
+                }
+                self.show_xm4_pairing_notice = false;
+            }
+        }
+
+        if let Some(device) = self.confirm_unpair.as_ref() {
+            let mp = &self.backend.state().multipoint;
+            if !mp.can_unpair(&device.mac) || !mp.devices.contains(device) {
+                self.confirm_unpair = None;
+            } else {
+                let mut cancel = false;
+                let mut delete = false;
+                let modal = egui::Modal::new(egui::Id::new("confirm_unpair")).show(ctx, |ui| {
+                    ui.set_width(260.0);
+                    ui.label(RichText::new("이어폰에서 페어링을 삭제할까요?").size(15.0).strong());
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(&device.name).size(14.0));
+                    ui.label(RichText::new(&device.mac).size(12.0).color(TEXT_MUTED));
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        delete = centered_button(ui, "삭제", Vec2::new(80.0, 32.0), true,
+                            SONY_LOW_RED, SURFACE_CONTROL, 7.0, 13.0).clicked();
+                        cancel = action_button(ui, "취소", false);
+                    });
+                });
+                if delete {
+                    self.removing = Some((device.mac.clone(), Instant::now(), false));
+                    pending_actions.push(DeviceAction::MultipointUnpair(device.mac.clone()));
+                }
+                if delete || cancel || modal.should_close() {
+                    self.confirm_unpair = None;
+                }
+            }
+        }
+
+        // Floating bottom toast overlay (zero layout shift — never resizes CentralPanel)
+        if let Some((msg, at)) = &self.toast {
+            let elapsed = at.elapsed().as_secs_f32();
+            let enter = 1.0 - (1.0 - elapsed / 0.155).clamp(0.0, 1.0).powi(3);
+            let leave = ((elapsed - 1.75) / 0.25).clamp(0.0, 1.0).powi(2);
+            let alpha = enter * (1.0 - leave);
+            if enter < 1.0 || elapsed >= 1.75 {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f32(1.75 - elapsed));
+            }
+            if alpha > 0.02 {
+                let a_bg = (alpha * 238.0).round() as u8;
+                let a_brd = (alpha * 220.0).round() as u8;
+                let a_txt = (alpha * 255.0).round() as u8;
+                let max_toast_w = (ctx.screen_rect().width() - 48.0).clamp(160.0, 360.0);
+                let bottom_pad = if self.mobile_top_inset > 0.0 {
+                    -28.0
+                } else {
+                    -14.0
+                };
+                egui::Area::new(egui::Id::new("floating_toast_overlay"))
+                    .anchor(
+                        Align2::CENTER_BOTTOM,
+                        egui::vec2(0.0, bottom_pad + 7.0 * (1.0 - alpha)),
+                    )
+                    .interactable(false)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(
+                                SURFACE_CARD.r(),
+                                SURFACE_CARD.g(),
+                                SURFACE_CARD.b(),
+                                a_bg,
+                            ))
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(
+                                    DIVIDER.r(),
+                                    DIVIDER.g(),
+                                    DIVIDER.b(),
+                                    a_brd,
+                                ),
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
+                                ui.set_max_width(max_toast_w);
+                                ui.add(
+                                    egui::Label::new(RichText::new(msg).size(12.0).color(
+                                        Color32::from_rgba_unmultiplied(
+                                            TEXT_PRIMARY.r(),
+                                            TEXT_PRIMARY.g(),
+                                            TEXT_PRIMARY.b(),
+                                            a_txt,
+                                        ),
+                                    ))
+                                    .wrap(),
+                                );
+                            });
+                    });
+            }
+        }
+
+        if updated_prefs.is_some()
+            || updated_notice_prefs.is_some()
+            || new_toast.is_some()
+            || req_disconnect
+            || req_refresh
+            || req_connect.is_some()
+            || !pending_actions.is_empty()
+        {
+            ctx.request_repaint();
+        }
+        if let Some(prefs) = updated_prefs {
+            self.backend.update_desktop_prefs(prefs);
+        }
+        if let Some(prefs) = updated_notice_prefs {
+            self.backend.update_notice_prefs(prefs);
+        }
+
+        if let Some(m) = new_toast {
+            self.show_toast(m);
+        }
+        if req_disconnect {
+            self.confirm_power_off = false;
+            self.backend.disconnect();
+            self.backend.refresh_devices();
+            self.show_toast("제어를 해제했습니다.");
+        }
+        if req_refresh {
+            self.backend.refresh_devices();
+        }
+        if let Some(route) = requested_route {
+            let model = normalize_sony_name(&self.backend.state().model_name);
+            if let Some(dev) = self.backend.devices().iter().find(|d| {
+                normalize_sony_name(&d.name).eq_ignore_ascii_case(&model)
+            }).cloned() {
+                #[cfg(target_os = "android")]
+                if route == AudioRoute::LePairing {
+                    self.show_toast("LE 오디오 페어링 모드로 전환합니다.");
+                }
+                req_connect = Some((dev, route));
+            } else {
+                self.backend.refresh_devices();
+                self.show_toast("기기 목록을 새로고침한 뒤 다시 시도해 주세요.");
+            }
+        }
+        if let Some((dev, route)) = req_connect {
+            self.backend.connect_route(&dev, route);
+        }
+        for act in pending_actions {
+            match &act {
+                DeviceAction::MultipointSwitchPlayback(target) => {
+                    self.toast = None;
+                    self.playback_request = Some(PlaybackRequest {
+                        target: target.clone(),
+                        started: Instant::now(),
+                        previous_error: self.backend.state().multipoint.last_switch_error,
+                    });
+                }
+                DeviceAction::SetLockedPlaybackDevice(_)
+                | DeviceAction::MultipointDisconnect(_)
+                | DeviceAction::MultipointForceSwitch { .. } => self.playback_request = None,
+                _ => {}
+            }
+            self.backend.send_action(act);
+        }
+    }
+}
+
+impl<B: SonyBackend> SonyLightApp<B> {
+    fn draw_device_picker(
+        &self,
+        ui: &mut egui::Ui,
+        req_connect: &mut Option<(BluetoothDeviceEntry, AudioRoute)>,
+    ) {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("페어링된 기기").size(15.0).strong());
+                if self.backend.is_connecting() || self.backend.is_refreshing() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spinner();
+                        if self.backend.is_connecting() {
+                            ui.label(RichText::new("연결 중...").size(11.5).color(SONY_BLUE));
+                        }
+                    });
+                }
+            });
+            ui.add_space(10.0);
+
+            let devices = self.backend.devices();
+            if devices.is_empty() {
+                ui.label(
+                    RichText::new(if self.backend.is_refreshing() {
+                        "기기 목록을 불러오는 중..."
+                    } else {
+                        "페어링된 기기 없음"
+                    })
+                    .size(12.5)
+                    .color(TEXT_MUTED),
+                );
+            } else {
+                for (idx, dev) in devices.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(8.0);
+                        hairline(ui);
+                        ui.add_space(8.0);
+                    }
+                    let standby = dev.connected || (self.backend.state().audio_only
+                        && dev.name.eq_ignore_ascii_case(&self.backend.state().model_name));
+                    let xm4 = normalize_sony_name(&dev.name).eq_ignore_ascii_case("WF-1000XM4");
+                    let buttons = 88.0;
+                    let row_text_w = (ui.available_width() - buttons).max(94.0);
+                    ui.horizontal(|ui| {
+                        let dot_col = if standby {
+                            SONY_BLUE
+                        } else {
+                            Color32::from_rgb(76, 76, 82)
+                        };
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 28.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.8, dot_col);
+
+                        ui.vertical(|ui| {
+                            ui.set_max_width(row_text_w);
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&dev.name).strong().size(14.0));
+                                if dev.is_ble {
+                                    spec_tag(ui, "BLE");
+                                }
+                            });
+                            let connection = if self.backend.state().audio_only
+                                && dev.name.eq_ignore_ascii_case(&self.backend.state().model_name)
+                            {
+                                "오디오 연결됨"
+                            } else if standby {
+                                "블루투스 연결됨"
+                            } else {
+                                "블루투스 연결 안 됨"
+                            };
+                            ui.label(RichText::new(connection).size(11.0).color(TEXT_MUTED));
+                            ui.label(RichText::new("제어 대기").size(11.0).color(SONY_BLUE));
+                            ui.label(RichText::new(&dev.mac).size(11.0).color(TEXT_MUTED));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if standby { "제어하기" } else if xm4 { "일반 연결" } else { "연결" };
+                            if !self.backend.is_connecting() && action_button(ui, label, true) {
+                                let route = if xm4 && !standby { AudioRoute::Classic } else { AudioRoute::Auto };
+                                *req_connect = Some((dev.clone(), route));
+                            }
+                        });
+                    });
+                }
+            }
+        });
+    }
+}
+
+pub fn normalize_sony_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let no_prefix = if lower.starts_with("le_") || lower.starts_with("le-") {
+        trimmed[3..].trim()
+    } else {
+        trimmed
+    };
+    let lower_np = no_prefix.to_ascii_lowercase();
+    for suffix in ["(le audio)_l", "(le audio)_r", "(le audio)"] {
+        if lower_np.ends_with(suffix) {
+            return no_prefix[..no_prefix.len() - suffix.len()].trim().to_string();
+        }
+    }
+    no_prefix.to_string()
+}
+
+pub fn is_likely_sony(name: &str) -> bool {
+    let normalized = normalize_sony_name(name).to_ascii_uppercase();
+    let model = normalized
+        .trim_start_matches("SONY ")
+        .trim_start_matches("LE_")
+        .trim_start_matches("LE-")
+        .trim_start_matches("SONY ");
+    ["WH-", "WF-", "WI-", "MDR-", "LINKBUDS", "ULT WEAR", "INZONE", "FLOAT RUN"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn picker_only_accepts_headphone_models() {
+        for name in [
+            "LE_WF-1000XM6",
+            "WF-1000XM4",
+            "WF-1000XM4(LE Audio)_L",
+            "WF-1000XM4(LE Audio)_R",
+            "Sony WH-1000XM5",
+            "LinkBuds S",
+            "ULT WEAR",
+        ] {
+            assert!(is_likely_sony(name));
+        }
+        for name in ["REDMI Watch 6 Active 2BB9", "Sony TV", "Multi Mouse", "Galaxy Watch"] {
+            assert!(!is_likely_sony(name));
+        }
+        assert_eq!(normalize_sony_name("WF-1000XM4(LE Audio)_L"), "WF-1000XM4");
+        assert_eq!(normalize_sony_name("WF-1000XM4(LE Audio)_R"), "WF-1000XM4");
+        assert_eq!(normalize_sony_name("WF-1000XM4 (LE Audio)"), "WF-1000XM4");
+        assert_eq!(normalize_sony_name("LE_WF-1000XM6"), "WF-1000XM6");
+    }
+
+    fn earbud(model: &str, connected: bool) -> BluetoothDeviceEntry {
+        BluetoothDeviceEntry {
+            name: format!("WF-1000{model}"),
+            mac: model.into(),
+            connected,
+            is_ble: model == "XM6",
+        }
+    }
+
+    #[test]
+    fn discovery_and_control_loss_wait_for_an_explicit_click() {
+        struct Picker {
+            state: DeviceState,
+            devices: Vec<BluetoothDeviceEntry>,
+            scans: usize,
+            refreshing: bool,
+            claims: Vec<String>,
+            lose_control: bool,
+        }
+        impl SonyBackend for Picker {
+            fn refresh_devices(&mut self) { self.scans += 1; self.refreshing = true; }
+            fn is_refreshing(&self) -> bool { self.refreshing }
+            fn devices(&self) -> &[BluetoothDeviceEntry] { &self.devices }
+            fn connect(&mut self, device: &BluetoothDeviceEntry) {
+                self.claims.push(device.mac.clone());
+                self.state = DeviceState::default();
+                self.state.connected = true;
+                self.state.model_name = device.name.clone();
+                self.state.protocol = ProtocolVersion::V2;
+            }
+            fn disconnect(&mut self) { self.state = DeviceState::default(); }
+            fn send_action(&mut self, _: DeviceAction) {}
+            fn poll(&mut self) -> bool {
+                if self.lose_control {self.disconnect(); self.lose_control = false;}
+                std::mem::take(&mut self.refreshing)
+            }
+            fn state(&self) -> &DeviceState { &self.state }
+            fn is_connecting(&self) -> bool {false}
+            fn last_error(&self) -> Option<&str> {None}
+            fn clear_error(&mut self) {}
+        }
+        for model in ["XM4", "XM6"] {
+            let mut app = SonyLightApp::new(Picker {
+                state: DeviceState::default(), devices: vec![earbud(model,true)],
+                scans: 0, refreshing: false, claims: vec![], lose_control: false,
+            }, 0.0);
+            let ctx = egui::Context::default();
+            let frame = |app: &mut SonyLightApp<Picker>, events| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(378.,800.))),
+                    events, ..Default::default()
+                }, |ctx| app.render(ctx))
+            };
+            frame(&mut app, vec![]);
+            app.next_scan = None;
+            let output = frame(&mut app, vec![]);
+            assert!(app.backend.scans >= 2);
+            assert!(app.backend.claims.is_empty());
+            let button = |output: &egui::FullOutput, label: &str| {
+                output.shapes.iter().find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label =>
+                        Some(text.visual_bounding_rect().center()),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing {label}"))
+            };
+            button(&output, "제어하기");
+            app.backend.state = DeviceState {
+                connected: true,
+                audio_only: true,
+                model_name: format!("WF-1000{model}"),
+                audio_codec: "AAC".into(),
+                ..Default::default()
+            };
+            for label in ["AAC", "제어하기"] {
+                let pos = button(&frame(&mut app, vec![]), label);
+                assert!(app.backend.claims.is_empty());
+                for pressed in [true, false] {
+                    frame(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                    }]);
+                }
+            }
+            assert_eq!(app.backend.claims, [model]);
+            app.backend.lose_control = true;
+            frame(&mut app, vec![]);
+            app.next_scan = None;
+            frame(&mut app, vec![]);
+            assert!(!app.backend.state.connected);
+            assert_eq!(app.backend.claims, [model]);
+        }
+    }
+
+    #[test]
+    fn sleeping_ui_receives_only_latest_state_and_skips_unchanged_polls() {
+        let (mut tx, rx) = DeviceSender::channel(None);
+        let mut state = DeviceState::default();
+        for level in 1..=20 {
+            state.nc_asm.ambient_level = level;
+            tx.publish(&state);
+        }
+        let Some(DeviceEvent::Updated(latest)) = rx.take() else {
+            panic!()
+        };
+        assert_eq!(latest.nc_asm.ambient_level, 20);
+        tx.publish(&state);
+        assert!(rx.take().is_none());
+        state.multipoint.locked_playback_mac = Some("pc".into());
+        tx.publish(&state);
+        assert!(matches!(rx.take(), Some(DeviceEvent::Updated(s)) if *s == state));
+    }
+
+    #[test]
+    fn disconnect_replaces_unread_state_and_preserves_error() {
+        let (mut tx, rx) = DeviceSender::channel(None);
+        tx.publish(&DeviceState::default());
+        tx.disconnect(Some("lost".into()));
+        assert!(matches!(rx.take(), Some(DeviceEvent::Disconnected(Some(e))) if e == "lost"));
+        assert!(rx.take().is_none());
+    }
+
+    #[test]
+    fn notice_prefs_bitmask_roundtrip() {
+        for pairing in [false, true] {
+            for switch in [false, true] {
+                let p = NoticePrefs {
+                    hide_xm4_le_pairing: pairing,
+                    hide_xm4_le_switch: switch,
+                };
+                assert_eq!(p.any_hidden(), pairing || switch);
+                assert_eq!(NoticePrefs::from_bitmask(p.to_bitmask()), p);
+            }
+        }
+    }
+
+    struct MockBackend {
+        state: DeviceState,
+        notice: NoticePrefs,
+        actions: Vec<DeviceAction>,
+    }
+
+    impl SonyBackend for MockBackend {
+        fn refresh_devices(&mut self) {}
+        fn devices(&self) -> &[BluetoothDeviceEntry] {
+            &[]
+        }
+        fn connect(&mut self, _device: &BluetoothDeviceEntry) {}
+        fn disconnect(&mut self) {}
+        fn send_action(&mut self, action: DeviceAction) {
+            self.actions.push(action);
+        }
+        fn poll(&mut self) -> bool {
+            false
+        }
+        fn state(&self) -> &DeviceState {
+            &self.state
+        }
+        fn is_connecting(&self) -> bool {
+            false
+        }
+        fn last_error(&self) -> Option<&str> {
+            None
+        }
+        fn clear_error(&mut self) {}
+        fn notice_prefs(&self) -> NoticePrefs {
+            self.notice
+        }
+        fn update_notice_prefs(&mut self, prefs: NoticePrefs) {
+            self.notice = prefs;
+        }
+    }
+
+    #[test]
+    fn header_reports_only_the_current_codec() {
+        let mut state = DeviceState { connected: true, ..Default::default() };
+        for codec in ["AAC", "SBC", "LDAC", "LC3 (LE Audio)"] {
+            state.audio_codec = codec.into();
+            assert_eq!(HeaderCodec::from_state(&state).unwrap().active, codec.split_whitespace().next().unwrap());
+        }
+        state.connected = false;
+        assert!(HeaderCodec::from_state(&state).is_none());
+    }
+
+    #[test]
+    fn audio_standby_keeps_the_codec_header_without_stale_settings() {
+        let mut app = SonyLightApp::new(MockBackend {
+            state: DeviceState {
+                connected: true, audio_only: true, model_name: "WF-1000XM6".into(),
+                audio_codec: "AAC".into(),
+                ..Default::default()
+            },
+            notice: NoticePrefs::default(), actions: vec![],
+        }, 0.0);
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| app.render(ctx));
+        let labels: Vec<_> = output.shapes.iter().filter_map(|item| match &item.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(!labels.contains(&"LDAC"));
+        for label in ["AAC", "제어 대기", "페어링된 기기", "설정"] {
+            assert!(labels.contains(&label), "{labels:?}");
+        }
+        assert!(!labels.contains(&"사운드"));
+        assert!(!labels.contains(&"앱 설정"));
+    }
+
+    #[test]
+    fn app_preferences_only_appear_in_header_settings() {
+        let mut app = SonyLightApp::new(MockBackend {
+            state: DeviceState {
+                connected: true,
+                model_name: "WF-1000XM6".into(),
+                ..Default::default()
+            },
+            notice: NoticePrefs::default(),
+            actions: vec![],
+        }, 36.0);
+        app.active_tab = ActiveTab::System;
+        let ctx = egui::Context::default();
+        for open in [false, true, false] {
+            app.show_app_settings = open;
+            let _ = ctx.run(Default::default(), |ctx| app.render(ctx));
+            let output = ctx.run(egui::RawInput {
+                time: Some(ctx.input(|i| i.time) + 0.3),
+                ..Default::default()
+            }, |ctx| app.render(ctx));
+            let labels: Vec<_> = output.shapes.iter().filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            }).collect();
+            assert_eq!(labels.contains(&"앱 설정"), open);
+            assert_eq!(labels.contains(&"안내 팝업 초기화"), open);
+            assert!(labels.contains(&"시스템"));
+            assert!(labels.contains(&"설정"));
+            assert!(!labels.iter().any(|s| s.contains("Windows 시작")));
+        }
+    }
+
+    #[test]
+    fn settings_popover_anchors_and_dismisses_without_changing_tabs() {
+        struct Desktop(DeviceState);
+        impl SonyBackend for Desktop {
+            fn refresh_devices(&mut self) {}
+            fn devices(&self) -> &[BluetoothDeviceEntry] { &[] }
+            fn connect(&mut self, _: &BluetoothDeviceEntry) { panic!("unexpected connect") }
+            fn disconnect(&mut self) { panic!("unexpected disconnect") }
+            fn send_action(&mut self, _: DeviceAction) { panic!("click reached device") }
+            fn poll(&mut self) -> bool { false }
+            fn state(&self) -> &DeviceState { &self.0 }
+            fn is_connecting(&self) -> bool { false }
+            fn last_error(&self) -> Option<&str> { None }
+            fn clear_error(&mut self) {}
+            fn desktop_prefs(&self) -> Option<DesktopPrefs> { Some(DesktopPrefs::default()) }
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = SonyLightApp::new(Desktop(DeviceState {
+            connected: true, model_name: "WF-1000XM6".into(), ..Default::default()
+        }), 0.0);
+        app.active_tab = ActiveTab::System;
+        let mut frame = |events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(456., 740.))),
+                time: Some(ctx.input(|i| i.time) + 0.25),
+                events,
+                ..Default::default()
+            }, |ctx| app.render(ctx))
+        };
+        let bounds = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        let click = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        }];
+        let first = frame(vec![]);
+        let button = bounds(&first, "설정").unwrap();
+        for pressed in [true, false] { frame(click(button.center(), pressed)); }
+        frame(vec![]);
+        let open = frame(vec![]);
+        let title = bounds(&open, "앱 설정").unwrap();
+        assert!(title.top() > button.bottom() && title.left() > 100.);
+        assert!(bounds(&open, "Windows 시작 시 트레이로 자동 실행").is_some());
+        assert!(bounds(&open, "안내 팝업 초기화").unwrap().bottom() < 400.);
+        let other_tab = bounds(&open, "사운드").unwrap();
+        for pressed in [true, false] { frame(click(other_tab.center(), pressed)); }
+        frame(vec![]);
+        assert!(bounds(&frame(vec![]), "앱 설정").is_none());
+        assert!(app.active_tab == ActiveTab::System);
+    }
+
+    #[test]
+    fn codec_header_fits_compact_and_regular_screens() {
+        for width in [320.0, 378.0, 480.0] {
+            let mut app = SonyLightApp::new(MockBackend {
+                state: DeviceState {
+                    connected: true,
+                    model_name: "WF-1000XM6".into(),
+                    audio_codec: "LDAC".into(),
+                    ..Default::default()
+                },
+                notice: NoticePrefs::default(),
+                actions: vec![],
+            }, 0.0);
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO, Vec2::new(width, 800.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.render(ctx));
+            let bounds = |label: &str| output.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect()),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label} at {width}"));
+            let ldac = bounds("LDAC");
+            assert!(ldac.right() < width - 16.0);
+            assert!(!bounds("제어 해제").intersects(ldac));
+            assert!(bounds("제어 해제").right() < bounds("설정").left());
+            assert!(bounds("설정").right() <= width - 16.0);
+            assert!(!bounds("WF-1000XM6").intersects(ldac));
+        }
+    }
+
+    #[test]
+    fn xm4_disabled_multipoint_is_not_unsupported() {
+        let mut state = DeviceState {
+            connected: true,
+            protocol: ProtocolVersion::V2,
+            model_name: "WF-1000XM4".into(),
+            le_audio: Some(false),
+            audio_codec: "AAC".into(),
+            has_table2: true,
+            ..Default::default()
+        };
+        state.multipoint.capabilities_received = true;
+        state.general_settings.push(GeneralSetting {
+            slot: 0,
+            title: "MULTIPOINT_SETTING".into(),
+            subtitle: String::new(),
+            value: GeneralSettingValue::Bool(false),
+        });
+        let mut app = SonyLightApp::new(MockBackend {
+            state, notice: NoticePrefs::default(), actions: vec![],
+        }, 0.0);
+        app.active_tab = ActiveTab::Connect;
+        let output = egui::Context::default().run(Default::default(), |ctx| app.render(ctx));
+        let labels: Vec<_> = output.shapes.iter().filter_map(|item| match &item.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.contains(&"2대 기기 동시 연결"));
+        assert!(!labels.contains(&"멀티포인트 미지원 기기"));
+        assert!(app.backend.actions.is_empty());
+    }
+
+    #[test]
+    fn xm4_classic_aac_stays_visible_after_le_permission_readback() {
+        use sony_mdr_core::{frame::pack_frame, DataType, MdrSession};
+
+        let mut session = MdrSession::new();
+        session.state.connected = true;
+        session.state.protocol = ProtocolVersion::V2;
+        session.state.model_name = "WF-1000XM4".into();
+        session.state.fw_version = "2.3.1".into();
+        for (seq, payload) in [
+            (0, [0x13, 0x02, 0x02]), // current codec AAC
+            (1, [0x47, 0x0c, 0x00]), // LE connection allowed
+            (0, [0x43, 0x0c, 0x00]), // permission can be changed
+        ] {
+            session.on_bytes_received(&pack_frame(DataType::DataMdr, seq, &payload));
+        }
+        assert_eq!(session.state.le_audio, Some(true));
+        let mut app = SonyLightApp::new(
+            MockBackend {
+                state: session.state,
+                notice: NoticePrefs {
+                    hide_xm4_le_pairing: true,
+                    ..Default::default()
+                },
+                actions: Vec::new(),
+            },
+            0.0,
+        );
+        app.active_tab = ActiveTab::Connect;
+        let ctx = egui::Context::default();
+        let output = ctx.run(Default::default(), |ctx| app.render(ctx));
+        let labels: Vec<_> = output.shapes.iter().filter_map(|item| match &item.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.contains(&"LE 오디오 (LC3)"), "{labels:?}");
+        assert!(labels.contains(&"AAC") && !labels.contains(&"현재 연결"), "{labels:?}");
+        assert!(labels.contains(&"LE 오디오로 연결"), "{labels:?}");
+        assert!(labels.contains(&"2대 기기 동시 연결"), "{labels:?}");
+        assert!(!labels.contains(&"멀티포인트를 사용하려면 LE 오디오를 꺼 주세요."));
+        assert!(labels.contains(&"LE 오디오가 활성화되어 있어 멀티포인트가 비활성화됩니다."), "{labels:?}");
+        assert!(labels.contains(&"연결된 기기"), "{labels:?}");
+        assert!(!labels.contains(&"멀티포인트 미지원 기기"));
+        assert!(!panels::xm4_le_active(&app.backend.state));
+        assert!(!labels.iter().any(|s| s.contains("LE 오디오 사용 중")));
+        assert!(app.backend.actions.is_empty());
+    }
+
+    #[test]
+    fn xm4_le_session_offers_classic_without_writing_the_toggle() {
+        let mut app = SonyLightApp::new(
+            MockBackend {
+                state: sony_mdr_core::le_bridge::default_xm4_le_bridge_state("WF-1000XM4", "2.3.1"),
+                notice: NoticePrefs { hide_xm4_le_pairing: true, ..Default::default() },
+                actions: Vec::new(),
+            },
+            0.0,
+        );
+        app.active_tab = ActiveTab::Connect;
+        let output = egui::Context::default().run(Default::default(), |ctx| app.render(ctx));
+        let labels: Vec<_> = output.shapes.iter().filter_map(|item| match &item.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert!(labels.contains(&"일반 블루투스로 연결") && !labels.contains(&"현재 연결"), "{labels:?}");
+        assert!(labels.contains(&"2대 기기 동시 연결"), "{labels:?}");
+        assert!(!labels.contains(&"멀티포인트를 사용하려면 LE 오디오를 꺼 주세요."));
+        assert!(labels.contains(&"LE 오디오가 활성화되어 있어 멀티포인트가 비활성화됩니다."), "{labels:?}");
+        assert!(labels.contains(&"연결된 기기"), "{labels:?}");
+        assert!(app.backend.actions.is_empty());
+    }
+
+    #[test]
+    fn setup_guide_survives_control_disconnect_and_lists_right_first() {
+        struct Setup(bool, DeviceState);
+        impl SonyBackend for Setup {
+            fn refresh_devices(&mut self) {}
+            fn devices(&self) -> &[BluetoothDeviceEntry] { &[] }
+            fn connect(&mut self, _: &BluetoothDeviceEntry) { unreachable!() }
+            fn disconnect(&mut self) { unreachable!() }
+            fn send_action(&mut self, _: DeviceAction) { unreachable!() }
+            fn poll(&mut self) -> bool { false }
+            fn state(&self) -> &DeviceState { &self.1 }
+            fn is_connecting(&self) -> bool { false }
+            fn last_error(&self) -> Option<&str> { None }
+            fn clear_error(&mut self) {}
+            fn take_xm4_pairing_notice(&mut self) -> bool { std::mem::take(&mut self.0) }
+            fn xm4_needs_pairing(&self) -> bool { true }
+        }
+        let ctx = egui::Context::default();
+        let mut app = SonyLightApp::new(Setup(true, DeviceState::default()), 0.0);
+        let frame = |app: &mut SonyLightApp<Setup>| ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(360., 780.))),
+            ..Default::default()
+        }, |ctx| app.render(ctx));
+        frame(&mut app);
+        let output = frame(&mut app);
+        let labels = output.shapes.iter().filter_map(|item| match &item.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect::<Vec<_>>().join(" ");
+        assert!(labels.contains("5초") && labels.contains("블루투스 설정"), "{labels}");
+        assert!(labels.find("_R").unwrap() < labels.find("_L").unwrap());
+        assert!(!labels.contains("멀티포인트"));
+    }
+
+    #[test]
+    fn xm4_pairing_notice_does_not_open_on_control_connection() {
+        let ctx = egui::Context::default();
+        let xm4_state = DeviceState {
+            connected: true,
+            model_name: "WF-1000XM4".into(),
+            protocol: ProtocolVersion::V2,
+            ..Default::default()
+        };
+        let mut app = SonyLightApp::new(
+            MockBackend {
+                state: xm4_state.clone(),
+                notice: NoticePrefs::default(),
+                actions: Vec::new(),
+            },
+            0.0,
+        );
+        let _ = ctx.run(Default::default(), |ctx| {
+            app.render(ctx);
+        });
+        assert!(!app.show_xm4_pairing_notice);
+
+        // When already hidden via preference, it must never open.
+        let mut hidden_app = SonyLightApp::new(
+            MockBackend {
+                state: xm4_state,
+                notice: NoticePrefs {
+                    hide_xm4_le_pairing: true,
+                    hide_xm4_le_switch: false,
+                },
+                actions: Vec::new(),
+            },
+            0.0,
+        );
+        let _ = ctx.run(Default::default(), |ctx| {
+            hidden_app.render(ctx);
+        });
+        assert!(!hidden_app.show_xm4_pairing_notice);
+
+        // XM6 never triggers the XM4 pairing notice.
+        let mut xm6_app = SonyLightApp::new(
+            MockBackend {
+                state: DeviceState {
+                    connected: true,
+                    model_name: "WF-1000XM6".into(),
+                    protocol: ProtocolVersion::V2,
+                    ..Default::default()
+                },
+                notice: NoticePrefs::default(),
+                actions: Vec::new(),
+            },
+            0.0,
+        );
+        let _ = ctx.run(Default::default(), |ctx| {
+            xm6_app.render(ctx);
+        });
+        assert!(!xm6_app.show_xm4_pairing_notice);
+    }
+
+    #[test]
+    fn le_audio_completion_emits_short_toast() {
+        let ctx = egui::Context::default();
+        let mut app = SonyLightApp::new(
+            MockBackend {
+                state: DeviceState {
+                    connected: true,
+                    model_name: "WF-1000XM4".into(),
+                    protocol: ProtocolVersion::V2,
+                    le_audio: Some(false),
+                    le_audio_pending: Some(true),
+                    ..Default::default()
+                },
+                notice: NoticePrefs {
+                    hide_xm4_le_pairing: true,
+                    hide_xm4_le_switch: false,
+                },
+                actions: Vec::new(),
+            },
+            0.0,
+        );
+        let _ = ctx.run(Default::default(), |ctx| app.render(ctx));
+        assert!(app.toast.is_none());
+
+        app.backend.state.le_audio_pending = None;
+        app.backend.state.le_audio = Some(true);
+        let _ = ctx.run(Default::default(), |ctx| app.render(ctx));
+        assert_eq!(
+            app.toast.as_ref().map(|(m, _)| m.as_str()),
+            Some("LE 오디오가 켜졌습니다.")
+        );
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    fn request() -> (PlaybackRequest, MultipointState) {
+        let request = PlaybackRequest {
+            target: "phone".into(),
+            started: Instant::now(),
+            previous_error: false,
+        };
+        let mp = MultipointState {
+            devices: vec![PairedDevice {
+                mac: "phone".into(),
+                name: "Phone".into(),
+                connected: true,
+                is_playback_device: false,
+            }],
+            ..Default::default()
+        };
+        (request, mp)
+    }
+
+    #[test]
+    fn playback_waits_for_confirmation_and_ends_on_disconnect_or_timeout() {
+        let (mut request, mut mp) = request();
+        assert!(request.update(&mp, Duration::from_secs(4)).is_none());
+        assert!(request
+            .update(&mp, Duration::from_secs(6))
+            .unwrap()
+            .contains("확인하지 못"));
+        mp.devices[0].is_playback_device = true;
+        assert!(request
+            .update(&mp, Duration::ZERO)
+            .unwrap()
+            .contains("Phone"));
+        mp.devices[0].connected = false;
+        assert!(request
+            .update(&mp, Duration::ZERO)
+            .unwrap()
+            .contains("끊겼"));
+    }
+
+    #[test]
+    fn retry_ignores_old_failure_until_the_worker_starts_the_new_switch() {
+        let (mut request, mut mp) = request();
+        request.previous_error = true;
+        mp.last_switch_error = true;
+        assert!(request.update(&mp, Duration::ZERO).is_none());
+        mp.last_switch_error = false;
+        assert!(request.update(&mp, Duration::ZERO).is_none());
+        mp.last_switch_error = true;
+        assert!(request
+            .update(&mp, Duration::ZERO)
+            .unwrap()
+            .contains("전환하지 못"));
+    }
+
+    #[test]
+    fn slider_previews_every_frame_and_commits_release_before_device_echo() {
+        let ctx = egui::Context::default();
+        let mut sent = vec![];
+        let mut previews = vec![];
+        for (frame, x) in [18.0, 18.0, 70.0, 100.0, 130.0, 180.0, 210.0]
+            .into_iter()
+            .enumerate()
+        {
+            let pos = egui::pos2(x, 20.0);
+            let mut input = egui::RawInput {
+                time: Some(frame as f64 / 120.0),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(pos));
+            if frame == 1 || frame == 6 {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: frame == 1,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut level = 1;
+                    if theme::sony_slider(ui, &mut level, 1, 20, 210.0).changed() {
+                        sent.push(level);
+                    }
+                    previews.push(level);
+                });
+            });
+        }
+        assert!(previews[2..].windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(sent, [previews[2], 20]);
+    }
+
+    #[test]
+    fn playback_button_rejects_repeated_taps_during_handoff_then_allows_lock() {
+        let ctx = egui::Context::default();
+        let mut clicks = vec![];
+        for frame in 0..32 {
+            let mut input = egui::RawInput {
+                time: Some(frame as f64 / 60.0),
+                ..Default::default()
+            };
+            let pos = egui::pos2(36.0, 20.0);
+            input.events.push(egui::Event::PointerMoved(pos));
+            if matches!(frame, 1 | 2 | 4 | 5 | 8 | 9 | 28 | 29) {
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: matches!(frame, 1 | 4 | 8 | 28),
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if theme::playback_button(ui, frame >= 7, false, (3..7).contains(&frame)) {
+                        clicks.push(frame);
+                    }
+                });
+            });
+        }
+        assert_eq!(clicks, [2, 29]);
+    }
+}

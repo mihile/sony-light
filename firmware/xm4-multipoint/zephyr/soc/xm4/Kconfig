@@ -1,0 +1,5 @@
+config SOC_XM4_LAB
+    select ARM
+    select CPU_CORTEX_M4
+    select CPU_HAS_VFP
+    select SOC_EARLY_INIT_HOOK

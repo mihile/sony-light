@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+list(APPEND BOARD_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+list(APPEND SOC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+list(APPEND DTS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
+find_package(Zephyr 4.3.2 EXACT REQUIRED HINTS $ENV{ZEPHYR_BASE})
+project(xm4_lab)
+target_sources(app PRIVATE src/host.c src/transport.c)

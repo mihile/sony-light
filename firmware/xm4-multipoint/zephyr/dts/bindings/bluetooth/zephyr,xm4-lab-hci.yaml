@@ -1,0 +1,8 @@
+description: In-process HCI interface for the XM4 host build
+compatible: "zephyr,xm4-lab-hci"
+include: bt-hci.yaml
+properties:
+  bt-hci-name:
+    default: "XM4 lab"
+  bt-hci-bus:
+    default: "virtual"

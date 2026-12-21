@@ -1,0 +1,36 @@
+/dts-v1/;
+#include <arm/armv7-m.dtsi>
+
+/ {
+    model = "XM4 application link study";
+    compatible = "zephyr,xm4-lab";
+    chosen {
+        zephyr,flash = &app;
+        zephyr,sram = &ram;
+        zephyr,bt-hci = &hci;
+        zephyr,entropy = &entropy;
+    };
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu@0 {
+            compatible = "arm,cortex-m4f";
+            reg = <0>;
+        };
+    };
+    app: flash@82fe000 {
+        compatible = "soc-nv-flash";
+        reg = <0x082fe000 0x200000>;
+    };
+    ram: memory@14205000 {
+        compatible = "mmio-sram";
+        reg = <0x14205000 0x3e000>;
+    };
+    hci: hci {
+        compatible = "zephyr,xm4-lab-hci";
+    };
+    entropy: entropy {
+        compatible = "zephyr,bt-hci-entropy";
+    };
+};
+&nvic { arm,num-irq-priority-bits = <3>; };

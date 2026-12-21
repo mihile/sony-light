@@ -1,0 +1,5 @@
+board:
+  name: xm4_lab
+  vendor: others
+  socs:
+    - name: xm4_lab
