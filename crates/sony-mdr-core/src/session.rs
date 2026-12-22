@@ -52,6 +52,14 @@ struct PendingTouch {
     query: Option<(u8, Option<Instant>)>,
 }
 
+fn is_idle_status_read(packet: &OutgoingPacket) -> bool {
+    matches!(
+        (packet.data_type, packet.payload.as_slice()),
+        (DataType::DataMdr, [v2::t1::cmd::NCASM_GET_PARAM, _])
+            | (DataType::DataMdrNo2, [v2::t2::cmd::PERI_GET_PARAM, _])
+    )
+}
+
 fn touch_write_type(packet: &OutgoingPacket) -> Option<u8> {
     match (packet.data_type, packet.payload.as_slice()) {
         (
@@ -662,7 +670,7 @@ impl MdrSession {
                             self.state.multipoint.music_hand_over_received = false;
                             self.last_lock_enforce = Some(Instant::now());
                             self.pending_lock_verify =
-                                Some(Instant::now() + Duration::from_millis(550));
+                                Some(Instant::now() + Duration::from_millis(350));
                         } else {
                             // 2-stage switch-then-lock: v2::encode_v2_action unlocked SSC+MHO and sent 0x3C.
                             // Confirm the actual route before locking it.
@@ -677,7 +685,7 @@ impl MdrSession {
                             self.state.multipoint.source_switch_received = false;
                             self.state.multipoint.music_hand_over_received = false;
                             self.pending_lock_after_switch =
-                                Some((mac.clone(), Instant::now() + Duration::from_millis(1000)));
+                                Some((mac.clone(), Instant::now() + Duration::from_millis(1200)));
                             self.pending_switch_verify = Some(PendingSwitchVerify {
                                 target_mac: mac.clone(),
                                 target_name: target_name.clone(),
@@ -693,7 +701,7 @@ impl MdrSession {
                         self.state.multipoint.music_hand_over_received = false;
                         self.last_lock_enforce = Some(Instant::now());
                         self.pending_lock_verify =
-                            Some(Instant::now() + Duration::from_millis(550));
+                            Some(Instant::now() + Duration::from_millis(350));
                     }
                 }
             }
@@ -756,8 +764,15 @@ impl MdrSession {
             _ => {}
         }
 
-        for p in pkts {
-            self.enqueue(p);
+        if matches!(
+            &action,
+            DeviceAction::MultipointSwitchPlayback(_) | DeviceAction::SetLockedPlaybackDevice(_)
+        ) {
+            self.enqueue_route_priority(pkts);
+        } else {
+            for p in pkts {
+                self.enqueue(p);
+            }
         }
         self.pump_tx()
     }
@@ -857,17 +872,27 @@ impl MdrSession {
         }
         if let Some((mac, due)) = self.pending_lock_after_switch.clone() {
             if Instant::now() >= due {
-                self.pending_lock_after_switch = None;
-                let still_locked_here = self.state.multipoint.locked_playback_mac.as_deref()
-                    == Some(mac.as_str())
-                    && self
-                        .state
-                        .multipoint
-                        .devices
-                        .iter()
-                        .any(|d| d.mac == mac && d.is_playback_device);
-                if still_locked_here {
+                let target_active = self
+                    .state
+                    .multipoint
+                    .devices
+                    .iter()
+                    .any(|d| d.mac == mac && d.is_playback_device);
+                if target_active
+                    && self.state.multipoint.locked_playback_mac.as_deref() == Some(mac.as_str())
+                {
+                    self.pending_lock_after_switch = None;
+                    self.last_lock_enforce = Some(Instant::now());
                     self.enqueue_hw_lock(true);
+                    self.pending_lock_verify =
+                        Some(Instant::now() + Duration::from_millis(350));
+                } else if self.pending_switch_verify.is_some() {
+                    // Keep pending_lock_after_switch alive until switch verify completes
+                    // so the temporary unlock used for 0x3C cannot erase the user's lock.
+                    self.pending_lock_after_switch =
+                        Some((mac, Instant::now() + Duration::from_millis(600)));
+                } else {
+                    self.pending_lock_after_switch = None;
                 }
                 let refresh = v2::encode_v2_action(&DeviceAction::RefreshMultipoint, &self.state);
                 for p in refresh {
@@ -890,7 +915,7 @@ impl MdrSession {
             if !verify.query_sent
                 && verify
                     .sent_at
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(1200))
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(700))
             {
                 verify.query_sent = true;
                 let refresh = v2::encode_v2_action(&DeviceAction::RefreshMultipoint, &self.state);
@@ -1172,6 +1197,14 @@ impl MdrSession {
                 self.state.le_audio = Some(true);
             }
             _ => {}
+        }
+    }
+
+    fn enqueue_route_priority(&mut self, pkts: Vec<OutgoingPacket>) {
+        // Drop queued background status polls so user switch/lock actions transmit immediately.
+        self.tx_queue.retain(|p| !is_idle_status_read(p));
+        for p in pkts.into_iter().rev() {
+            self.tx_queue.push_front(p);
         }
     }
 
@@ -1471,6 +1504,14 @@ impl MdrSession {
                         }
                         if res_code == 0x00 {
                             self.lock_switch_blocked_until = None;
+                            // Earbud confirmed switch success — query immediately instead of waiting 700ms.
+                            if let Some(verify) = self.pending_switch_verify.as_mut() {
+                                verify.query_sent = true;
+                            }
+                            let refresh =
+                                v2::encode_v2_action(&DeviceAction::RefreshMultipoint, &self.state);
+                            self.enqueue_route_priority(refresh);
+                            self.last_multipoint_poll = Instant::now();
                         } else {
                             self.pending_lock_after_switch = None;
                             // On 0x03 (FAIL_A2DP_NOT_CONNECT, e.g. LE Audio rejection), automatically
@@ -1695,7 +1736,7 @@ impl MdrSession {
                                 self.last_lock_enforce = Some(Instant::now());
                                 self.enqueue_hw_lock(true);
                                 self.pending_lock_verify =
-                                    Some(Instant::now() + Duration::from_millis(550));
+                                    Some(Instant::now() + Duration::from_millis(350));
                             }
                         }
                     }
@@ -1726,9 +1767,17 @@ impl MdrSession {
                             self.enqueue(p);
                         }
                     }
-                    if is_peri_list || is_src_switch_param {
-                        self.enforce_locked_device_if_needed();
-                    }
+        if is_src_switch_param && self.pending_lock_verify.is_some() {
+            let want_locked = self.state.multipoint.locked_playback_mac.is_some();
+            if self.state.multipoint.lock_status_known()
+                && self.state.multipoint.hardware_locked() == want_locked
+            {
+                self.pending_lock_verify = None;
+            }
+        }
+        if is_peri_list || is_src_switch_param {
+            self.enforce_locked_device_if_needed();
+        }
                 }
             }
             _ => {}
@@ -1762,7 +1811,7 @@ impl MdrSession {
         let mp = &self.state.multipoint;
         // Another host may have unlocked while this app was offline. Never
         // switch or relock from a cached preference on an unlocked XM6.
-        if xm6 && mp.music_hand_over_supported && !mp.hardware_locked() {
+        if self.check_saved_lock && xm6 && mp.music_hand_over_supported && !mp.hardware_locked() {
             if mp.source_switch_enabled && mp.music_hand_over_enabled {
                 self.check_saved_lock = false;
                 self.set_persisted_locked_mac(None);
@@ -2332,6 +2381,85 @@ mod xm6_tests {
         assert_eq!(s.state.multipoint.route_control, RouteControl::Unavailable);
         assert!(s.state.multipoint.locked_playback_mac.is_none());
         assert!(s.pending_route.is_none());
+    }
+
+    #[test]
+    fn xm6_switch_then_lock_keeps_lock_on_temporary_unlock_readback() {
+        let mut s = connected(false);
+        let pc = "AA:BB:CC:11:22:33".to_string();
+        let phone = "DD:EE:FF:44:55:66".to_string();
+        s.state.multipoint.supported = true;
+        s.state.multipoint.source_switch_supported = true;
+        s.state.multipoint.music_hand_over_supported = true;
+        s.state.multipoint.source_switch_enabled = false;
+        s.state.multipoint.music_hand_over_enabled = false;
+        s.state.multipoint.source_switch_received = true;
+        s.state.multipoint.music_hand_over_received = true;
+        s.state.multipoint.route_received = true;
+        s.state.multipoint.devices = vec![
+            PairedDevice { mac: pc.clone(), name: "PC".into(), connected: true, is_playback_device: true },
+            PairedDevice { mac: phone.clone(), name: "Phone".into(), connected: true, is_playback_device: false },
+        ];
+
+        let _ = s.apply_action(DeviceAction::SetLockedPlaybackDevice(Some(phone.clone())));
+        assert_eq!(s.state.multipoint.locked_playback_mac.as_deref(), Some(phone.as_str()));
+
+        // Simulate reading temporary unlock flags (SSC=1, MHO=0) before switch completes.
+        s.on_bytes_received(&pack_frame(DataType::DataMdrNo2, 0, &[0x37, 1, 1]));
+        s.on_bytes_received(&pack_frame(DataType::DataMdrNo2, 1, &[0x37, 3, 0]));
+        assert_eq!(
+            s.state.multipoint.locked_playback_mac.as_deref(),
+            Some(phone.as_str())
+        );
+        assert!(s.pending_lock_after_switch.is_some());
+    }
+
+    #[test]
+    fn xm6_switch_success_0x3d_triggers_immediate_refresh() {
+        let mut s = connected(false);
+        let target = "DD:EE:FF:44:55:66".to_string();
+        s.state.multipoint.supported = true;
+        s.state.multipoint.source_switch_supported = true;
+        s.state.multipoint.devices = vec![
+            PairedDevice { mac: "AA:BB:CC:11:22:33".into(), name: "PC".into(), connected: true, is_playback_device: true },
+            PairedDevice { mac: target.clone(), name: "Phone".into(), connected: true, is_playback_device: false },
+        ];
+        let _ = s.apply_action(DeviceAction::MultipointSwitchPlayback(target.clone()));
+        s.pending_switch_verify.as_mut().unwrap().sent_at = Some(Instant::now());
+        s.in_flight = None;
+
+        let mut ok = vec![0x3D, 1, 0];
+        ok.extend_from_slice(target.as_bytes());
+        let tx = s.on_bytes_received(&pack_frame(DataType::DataMdrNo2, 0, &ok));
+        assert!(tx.len() >= 2, "expected ACK + immediate RefreshMultipoint");
+        assert!(s.pending_switch_verify.as_ref().unwrap().query_sent);
+    }
+
+    #[test]
+    fn xm6_switch_action_skips_queued_idle_polls() {
+        let mut s = connected(false);
+        s.state.multipoint.supported = true;
+        s.state.multipoint.source_switch_supported = true;
+        s.state.multipoint.source_switch_enabled = true;
+        s.state.multipoint.devices = vec![
+            PairedDevice { mac: "AA:BB:CC:11:22:33".into(), name: "PC".into(), connected: true, is_playback_device: true },
+            PairedDevice { mac: "DD:EE:FF:44:55:66".into(), name: "Phone".into(), connected: true, is_playback_device: false },
+        ];
+        s.enqueue(OutgoingPacket {
+            data_type: DataType::DataMdr,
+            payload: vec![v2::t1::cmd::NCASM_GET_PARAM, 0x17],
+        });
+        s.enqueue(OutgoingPacket {
+            data_type: DataType::DataMdrNo2,
+            payload: vec![v2::t2::cmd::PERI_GET_PARAM, v2::t2::peri::PAIRING_WITH_COD],
+        });
+
+        let tx = s.apply_action(DeviceAction::MultipointSwitchPlayback(
+            "DD:EE:FF:44:55:66".into(),
+        ));
+        assert_eq!(tx.len(), 1);
+        assert!(s.in_flight.as_ref().unwrap().packet.payload.starts_with(&[0x3C, 0x01]));
+        assert!(s.tx_queue.iter().all(|p| !is_idle_status_read(p)));
     }
 }
 

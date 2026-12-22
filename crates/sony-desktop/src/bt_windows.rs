@@ -751,65 +751,79 @@ mod win_bt {
                 .get()
                 .map_err(|e| format!("BLE 장치 응답 실패: {e}"))?;
 
-            let services_res = device
-                .GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Uncached)
-                .map_err(|e| format!("GATT 서비스 조회 실패: {e}"))?
-                .get()
-                .map_err(|e| format!("GATT 서비스 응답 실패: {e}"))?;
+            let find_service_and_chars = |mode: BluetoothCacheMode| -> Result<(GattDeviceService, GattCharacteristic, GattCharacteristic, bool), String> {
+                let services_res = device
+                    .GetGattServicesWithCacheModeAsync(mode)
+                    .map_err(|e| format!("GATT 서비스 조회 실패: {e}"))?
+                    .get()
+                    .map_err(|e| format!("GATT 서비스 응답 실패: {e}"))?;
 
-            if services_res.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success
-            {
-                return Err("BLE GATT 서비스 검색 실패 (기기 연결 상태를 확인하세요)".to_string());
-            }
-
-            let services = services_res.Services().map_err(|e| e.to_string())?;
-            let mut target_svc: Option<GattDeviceService> = None;
-            for i in 0..services.Size().unwrap_or(0) {
-                let svc = services.GetAt(i).map_err(|e| e.to_string())?;
-                let uuid = svc.Uuid().map_err(|e| e.to_string())?;
-                if uuid == target_uuid {
-                    target_svc = Some(svc);
-                    break;
+                if services_res.Status().map_err(|e| e.to_string())?
+                    != GattCommunicationStatus::Success
+                {
+                    return Err("BLE GATT 서비스 검색 실패 (기기 연결 상태를 확인하세요)".to_string());
                 }
-            }
-            let service = target_svc.ok_or_else(|| {
-                format!("Sony BLE MDR 서비스({SERVICE_UUID_BLE})를 찾을 수 없습니다.")
-            })?;
 
-            let chars_res = service
-                .GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)
-                .map_err(|e| format!("GATT 특성 조회 실패: {e}"))?
-                .get()
-                .map_err(|e| format!("GATT 특성 응답 실패: {e}"))?;
-
-            if chars_res.Status().map_err(|e| e.to_string())? != GattCommunicationStatus::Success {
-                return Err("GATT 특성 목록 획득 실패".to_string());
-            }
-
-            let chars = chars_res.Characteristics().map_err(|e| e.to_string())?;
-            let mut write_char: Option<GattCharacteristic> = None;
-            let mut notify_char: Option<GattCharacteristic> = None;
-            let mut write_without_response = false;
-
-            for i in 0..chars.Size().unwrap_or(0) {
-                let ch = chars.GetAt(i).map_err(|e| e.to_string())?;
-                let props = ch.CharacteristicProperties().map_err(|e| e.to_string())?;
-                let has_write = (props & GattCharacteristicProperties::Write).0 != 0;
-                let has_wnr = (props & GattCharacteristicProperties::WriteWithoutResponse).0 != 0;
-                let has_notify = (props & GattCharacteristicProperties::Notify).0 != 0;
-                let has_indicate = (props & GattCharacteristicProperties::Indicate).0 != 0;
-
-                if write_char.is_none() && (has_write || has_wnr) {
-                    write_char = Some(ch.clone());
-                    write_without_response = has_wnr;
+                let services = services_res.Services().map_err(|e| e.to_string())?;
+                let mut target_svc: Option<GattDeviceService> = None;
+                for i in 0..services.Size().unwrap_or(0) {
+                    let svc = services.GetAt(i).map_err(|e| e.to_string())?;
+                    let uuid = svc.Uuid().map_err(|e| e.to_string())?;
+                    if uuid == target_uuid {
+                        target_svc = Some(svc);
+                        break;
+                    }
                 }
-                if notify_char.is_none() && (has_notify || has_indicate) {
-                    notify_char = Some(ch);
-                }
-            }
+                let service = target_svc.ok_or_else(|| {
+                    format!("Sony BLE MDR 서비스({SERVICE_UUID_BLE})를 찾을 수 없습니다.")
+                })?;
 
-            let write_char = write_char.ok_or("쓰기 가능한 BLE 특성을 찾지 못했습니다.")?;
-            let notify_char = notify_char.ok_or("알림 가능한 BLE 특성을 찾지 못했습니다.")?;
+                let chars_res = service
+                    .GetCharacteristicsWithCacheModeAsync(mode)
+                    .map_err(|e| format!("GATT 특성 조회 실패: {e}"))?
+                    .get()
+                    .map_err(|e| format!("GATT 특성 응답 실패: {e}"))?;
+
+                if chars_res.Status().map_err(|e| e.to_string())?
+                    != GattCommunicationStatus::Success
+                {
+                    return Err("GATT 특성 목록 획득 실패".to_string());
+                }
+
+                let chars = chars_res.Characteristics().map_err(|e| e.to_string())?;
+                let mut write_char: Option<GattCharacteristic> = None;
+                let mut notify_char: Option<GattCharacteristic> = None;
+                let mut write_without_response = false;
+
+                for i in 0..chars.Size().unwrap_or(0) {
+                    let ch = chars.GetAt(i).map_err(|e| e.to_string())?;
+                    let props = ch.CharacteristicProperties().map_err(|e| e.to_string())?;
+                    let has_write = (props & GattCharacteristicProperties::Write).0 != 0;
+                    let has_wnr =
+                        (props & GattCharacteristicProperties::WriteWithoutResponse).0 != 0;
+                    let has_notify = (props & GattCharacteristicProperties::Notify).0 != 0;
+                    let has_indicate = (props & GattCharacteristicProperties::Indicate).0 != 0;
+
+                    if write_char.is_none() && (has_write || has_wnr) {
+                        write_char = Some(ch.clone());
+                        write_without_response = has_wnr;
+                    }
+                    if notify_char.is_none() && (has_notify || has_indicate) {
+                        notify_char = Some(ch);
+                    }
+                }
+
+                let write_char = write_char.ok_or("쓰기 가능한 BLE 특성을 찾지 못했습니다.")?;
+                let notify_char = notify_char.ok_or("알림 가능한 BLE 특성을 찾지 못했습니다.")?;
+                Ok((service, write_char, notify_char, write_without_response))
+            };
+
+            // Try Windows GATT cache first for fast XM6 takeover/rebind; fall back to uncached OTA discovery.
+            let (service, write_char, notify_char, write_without_response) =
+                match find_service_and_chars(BluetoothCacheMode::Cached) {
+                    Ok(found) => found,
+                    Err(_) => find_service_and_chars(BluetoothCacheMode::Uncached)?,
+                };
 
             let (tx, rx) = mpsc::channel::<Vec<u8>>();
             let handler = TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(

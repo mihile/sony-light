@@ -1350,8 +1350,13 @@ impl SonyBackend for AndroidBackend {
                         if session.needs_primary_control() && label.contains("BLE") {
                             // Re-subscribe for sound or playback changes.
                             // Do not disconnect the LE Audio stream or change multipoint.
-                            log::info!("Reclaiming primary GATT (secondary={on_sibling})");
-                            match jni_bridge::connect_with_exclude(&mac, "") {
+                            let reclaim_exclude = if on_sibling {
+                                jni_bridge::connected_mac()
+                            } else {
+                                String::new()
+                            };
+                            log::info!("Reclaiming primary GATT (secondary={on_sibling}, exclude={reclaim_exclude})");
+                            match jni_bridge::connect_with_exclude(&mac, &reclaim_exclude) {
                                 Ok(_) => {
                                     on_sibling =
                                         !jni_bridge::connected_mac().eq_ignore_ascii_case(&mac);
