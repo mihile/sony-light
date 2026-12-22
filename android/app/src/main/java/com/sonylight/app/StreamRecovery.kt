@@ -184,7 +184,9 @@ internal class StreamRecovery(
             health?.stereo == true && policy.verifying -> 4000L
             missing != null && coolingDown && !alreadyTried -> (90000L - elapsed).coerceIn(1000L, 30000L)
             missing != null && !alreadyTried && target == null -> 2000L
-            health == null || !health.media || alreadyTried -> 10000L
+            health?.leftPlaying == true && health.rightPlaying == true -> 30000L
+            health == null || alreadyTried -> 30000L
+            !health.media -> 20000L
             else -> 30000L
         }
         nextCheck = time + delay

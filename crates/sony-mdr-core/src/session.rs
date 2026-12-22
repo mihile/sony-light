@@ -12,7 +12,8 @@ use crate::v2;
 const ACK_TIMEOUT: Duration = Duration::from_millis(1200);
 /// Classic RFCOMM over a dual-ACL multipoint link can have 1.5–2.5s RTT while another host streams A2DP.
 const ACK_TIMEOUT_RFCOMM: Duration = Duration::from_millis(2500);
-const XM6_IDLE_INTERVAL: Duration = Duration::from_millis(500);
+const XM6_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
+const IDLE_SYNC_INTERVAL: Duration = Duration::from_secs(6);
 const XM6_STATUS_TIMEOUT: Duration = Duration::from_millis(240);
 const MAX_RETRIES: u8 = 2;
 
@@ -109,6 +110,7 @@ pub struct MdrSession {
     local_bt_mac: Option<String>,
     consecutive_ack_timeouts: u8,
     last_rx_data: Option<(u8, u8, Vec<u8>)>,
+    background: bool,
 }
 
 impl Default for MdrSession {
@@ -155,6 +157,7 @@ impl MdrSession {
             local_bt_mac: None,
             consecutive_ack_timeouts: 0,
             last_rx_data: None,
+            background: false,
         }
     }
 
@@ -288,6 +291,32 @@ impl MdrSession {
 
     pub fn set_secondary_ble(&mut self, secondary: bool) {
         self.secondary_ble = secondary;
+    }
+
+    /// Pause idle BLE status polling while the mobile UI is backgrounded, and
+    /// immediately trigger a fresh sync when returning to the foreground.
+    pub fn set_background(&mut self, background: bool) -> Vec<Vec<u8>> {
+        let was_bg = self.background;
+        self.background = background;
+        if was_bg && !background && self.state.connected && self.state.protocol == ProtocolVersion::V2 {
+            let now = Instant::now();
+            self.last_multipoint_poll = now;
+            self.last_control_ack = now;
+            if self.is_idle() && self.consecutive_ack_timeouts < self.ack_timeout_limit() {
+                if self.state.nc_asm.supported {
+                    self.enqueue_nc_status();
+                }
+                if self.state.multipoint.supported {
+                    let refresh =
+                        v2::encode_v2_action(&DeviceAction::RefreshMultipoint, &self.state);
+                    for p in refresh {
+                        self.enqueue(p);
+                    }
+                }
+                return self.pump_tx();
+            }
+        }
+        Vec::new()
     }
 
     pub fn expecting_mp_restart(&self) -> bool {
@@ -972,12 +1001,13 @@ impl MdrSession {
         // Lightweight periodic hardware sync (every 3s when idle):
         // LE Audio (LC3) devices like WF-1000XM6 do not always push PERI_NTFY_PARAM or NCASM_NTFY_PARAM
         // (e.g. when connected to a secondary TWS bud or after another host changes state).
-        if self.state.connected
+        if !self.background
+            && self.state.connected
             && self.state.protocol == ProtocolVersion::V2
             && (self.state.multipoint.supported || self.state.nc_asm.supported)
             && self.is_idle()
             && self.consecutive_ack_timeouts < self.ack_timeout_limit()
-            && self.last_multipoint_poll.elapsed() >= Duration::from_secs(3)
+            && self.last_multipoint_poll.elapsed() >= IDLE_SYNC_INTERVAL
         {
             self.last_multipoint_poll = Instant::now();
             if self.state.nc_asm.supported {
@@ -992,7 +1022,8 @@ impl MdrSession {
         }
         // On a known XM6 route, try the next independent status read instead of
         // spending 3.6s repeating each poll. Writes retain the normal retry budget.
-        let polling = self.is_xm6_ble()
+        let polling = !self.background
+            && self.is_xm6_ble()
             && self.state.connected
             && self.state.protocol == ProtocolVersion::V2
             && self.pending_le.is_none()
@@ -2460,6 +2491,21 @@ mod xm6_tests {
         assert_eq!(tx.len(), 1);
         assert!(s.in_flight.as_ref().unwrap().packet.payload.starts_with(&[0x3C, 0x01]));
         assert!(s.tx_queue.iter().all(|p| !is_idle_status_read(p)));
+    }
+
+    #[test]
+    fn xm6_background_pauses_idle_ble_polling_and_refreshes_on_resume() {
+        let mut s = polled_xm6();
+        s.state.multipoint.supported = true;
+        assert!(s.set_background(true).is_empty());
+        s.last_control_ack -= XM6_IDLE_INTERVAL * 4;
+        s.last_multipoint_poll -= IDLE_SYNC_INTERVAL * 2;
+        assert!(s.poll_timeout().is_empty());
+        assert!(s.is_idle());
+
+        let resume = s.set_background(false);
+        assert_eq!(resume.len(), 1);
+        assert!(!s.is_idle());
     }
 }
 

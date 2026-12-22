@@ -75,12 +75,18 @@ class MainActivity : NativeActivity() {
     override fun onResume() {
         super.onResume()
         current = WeakReference(this)
+        BluetoothBridge.setAppForeground(true)
         EarbudLinkReceiver.startIfPermitted(applicationContext)
         Xm4LowLatency.syncFromForeground(this)
         if (intent.getBooleanExtra("show_stream_settings", false)) {
             intent.removeExtra("show_stream_settings")
             window.decorView.postDelayed({ showStreamSettings() }, 2500)
         }
+    }
+
+    override fun onStop() {
+        BluetoothBridge.setAppForeground(false)
+        super.onStop()
     }
 
     override fun onDestroy() {

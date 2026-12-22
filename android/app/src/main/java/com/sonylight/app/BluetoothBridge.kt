@@ -112,6 +112,26 @@ object BluetoothBridge {
     private val rfcommRxQueue = ConcurrentLinkedQueue<ByteArray>()
     private val bleRxQueue = ConcurrentLinkedQueue<ByteArray>()
     private val lock = Any()
+    private val rxSignal = Object()
+    @Volatile private var wakePending: Boolean = false
+    @Volatile private var appInForeground: Boolean = true
+
+    @JvmStatic
+    fun isAppInForeground(): Boolean = appInForeground
+
+    @JvmStatic
+    fun setAppForeground(foreground: Boolean) {
+        appInForeground = foreground
+        wakeReader()
+    }
+
+    @JvmStatic
+    fun wakeReader() {
+        synchronized(rxSignal) {
+            wakePending = true
+            rxSignal.notifyAll()
+        }
+    }
 
     @Volatile private var a2dp: BluetoothProfile? = null
     private val a2dpListener = object : BluetoothProfile.ServiceListener {
@@ -813,14 +833,20 @@ object BluetoothBridge {
                     val n = input.read(buf)
                     if (n < 0) break
                     if (n > 0) {
+                        var added = false
                         synchronized(lock) {
-                            if (socket === sock) rfcommRxQueue.add(buf.copyOf(n))
+                            if (socket === sock) {
+                                rfcommRxQueue.add(buf.copyOf(n))
+                                added = true
+                            }
                         }
+                        if (added) wakeReader()
                     }
                 }
             } catch (_: IOException) {
             } finally {
                 synchronized(lock) { if (socket === sock) rfcommClosed = true }
+                wakeReader()
             }
         }, "SonyLight-RFCOMM-RX")
         thread.isDaemon = true
@@ -858,6 +884,7 @@ object BluetoothBridge {
                         setupError.compareAndSet(null, "GATT 연결 종료 (status=$status)")
                         readyLatch.countDown()
                     }
+                    wakeReader()
                 }
             }
 
@@ -957,6 +984,7 @@ object BluetoothBridge {
                 if (activeCallback !== this) return
                 if (value.isNotEmpty()) {
                     bleRxQueue.add(value.copyOf())
+                    wakeReader()
                 }
             }
 
@@ -970,6 +998,7 @@ object BluetoothBridge {
                 val value = characteristic.value
                 if (value != null && value.isNotEmpty()) {
                     bleRxQueue.add(value.copyOf())
+                    wakeReader()
                 }
             }
         }
@@ -1035,6 +1064,7 @@ object BluetoothBridge {
             gatt = null
             bleRxQueue.clear()
         }
+        wakeReader()
     }
 
     @JvmStatic
@@ -1144,6 +1174,37 @@ object BluetoothBridge {
             out.write(pkt)
         }
         return out.toByteArray()
+    }
+
+    /**
+     * Event-driven read: returns immediately if bytes or disconnect are ready,
+     * otherwise blocks up to timeoutMs until RX data, disconnect, or wakeReader().
+     */
+    @JvmStatic
+    fun readBytesWait(timeoutMs: Int): ByteArray? {
+        val first = readBytes()
+        if (first == null || first.isNotEmpty() || timeoutMs <= 0) return first
+        val deadline = android.os.SystemClock.elapsedRealtime() + timeoutMs
+        synchronized(rxSignal) {
+            while (true) {
+                val next = readBytes()
+                if (next == null || next.isNotEmpty()) {
+                    wakePending = false
+                    return next
+                }
+                if (wakePending) {
+                    wakePending = false
+                    return ByteArray(0)
+                }
+                val remain = deadline - android.os.SystemClock.elapsedRealtime()
+                if (remain <= 0L) return ByteArray(0)
+                try {
+                    rxSignal.wait(remain)
+                } catch (_: InterruptedException) {
+                    return ByteArray(0)
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------------------

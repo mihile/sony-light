@@ -62,11 +62,35 @@ mod jni_bridge {
     {
         let vm = JVM.get().ok_or("JNI JVM 미초기화")?;
         let cls_ref = BRIDGE_CLASS.get().ok_or("BluetoothBridge 미초기화")?;
-        let mut env = vm
-            .attach_current_thread()
-            .map_err(|e| format!("JNI attach 실패: {e}"))?;
+        // Reuse the thread's JVM attachment across calls instead of attaching/detaching
+        // a brand-new ART java.lang.Thread on every poll cycle.
+        let mut env = match vm.get_env() {
+            Ok(env) => env,
+            Err(_) => vm
+                .attach_current_thread_permanently()
+                .map_err(|e| format!("JNI attach 실패: {e}"))?,
+        };
         let cls: &JClass = cls_ref.as_obj().into();
-        f(&mut env, cls)
+        // Pop all temporary JString/JByteArray local references on every call
+        // because the thread stays permanently attached.
+        env.with_local_frame(16, |env| Ok::<Result<T, String>, jni::errors::Error>(f(env, cls)))
+            .map_err(|e| format!("JNI local frame 실패: {e}"))?
+    }
+
+    pub fn is_app_in_foreground() -> bool {
+        with_bridge(|env, cls| {
+            env.call_static_method(cls, "isAppInForeground", "()Z", &[])
+                .and_then(|v| v.z())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_or(true)
+    }
+
+    pub fn wake_reader() {
+        let _ = with_bridge(|env, cls| {
+            let _ = env.call_static_method(cls, "wakeReader", "()V", &[]);
+            Ok(())
+        });
     }
 
     pub fn list_paired_devices() -> Vec<BluetoothDeviceEntry> {
@@ -302,9 +326,19 @@ mod jni_bridge {
 
     /// Returns `Ok(Some(bytes))` on data, `Ok(None)` on idle/empty, `Err` when disconnected.
     pub fn read_bytes() -> Result<Option<Vec<u8>>, String> {
+        read_bytes_wait(0)
+    }
+
+    /// Event-driven blocking read up to `timeout_ms`; wakes immediately on RX, disconnect, or `wake_reader()`.
+    pub fn read_bytes_wait(timeout_ms: i32) -> Result<Option<Vec<u8>>, String> {
         with_bridge(|env, cls| {
             let val = env
-                .call_static_method(cls, "readBytes", "()[B", &[])
+                .call_static_method(
+                    cls,
+                    "readBytesWait",
+                    "(I)[B",
+                    &[JValue::Int(timeout_ms)],
+                )
                 .and_then(|v| v.l())
                 .map_err(|e| e.to_string())?;
             if val.is_null() {
@@ -905,7 +939,34 @@ fn run_android_le_audio_bridge_session(
 
     loop {
         let mut changed = false;
-        for cmd in cmd_rx.try_iter() {
+        let poll_interval = if jni_bridge::is_app_in_foreground() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(15)
+        };
+        let wait = poll_interval.saturating_sub(last_poll.elapsed());
+        let first_cmd = if wait.is_zero() {
+            match cmd_rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    jni_bridge::close_le_bridge_monitor();
+                    evt_tx.disconnect(None);
+                    return;
+                }
+            }
+        } else {
+            match cmd_rx.recv_timeout(wait) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    jni_bridge::close_le_bridge_monitor();
+                    evt_tx.disconnect(None);
+                    return;
+                }
+            }
+        };
+        for cmd in first_cmd.into_iter().chain(cmd_rx.try_iter()) {
             match cmd {
                 WorkerCmd::Disconnect => {
                     jni_bridge::close_le_bridge_monitor();
@@ -1020,7 +1081,7 @@ fn run_android_le_audio_bridge_session(
             continue;
         }
 
-        if last_poll.elapsed() >= Duration::from_secs(2) {
+        if last_poll.elapsed() >= poll_interval {
             last_poll = Instant::now();
             let snap = jni_bridge::poll_le_bridge_monitor();
             let (alive, changed) = apply_monitor_snapshot(&snap, &mut state);
@@ -1038,8 +1099,6 @@ fn run_android_le_audio_bridge_session(
                 }
             }
         }
-
-        thread::sleep(Duration::from_millis(30));
     }
 }
 
@@ -1122,6 +1181,10 @@ impl SonyBackend for AndroidBackend {
 
     fn set_egui_ctx(&mut self, ctx: egui::Context) {
         self.ctx = Some(ctx);
+    }
+
+    fn is_backgrounded(&self) -> bool {
+        !jni_bridge::is_app_in_foreground()
     }
 
     fn is_refreshing(&self) -> bool {
@@ -1266,9 +1329,30 @@ impl SonyBackend for AndroidBackend {
                 }
 
                 if link_lost_reason.is_none() {
+                    let mut was_bg = !jni_bridge::is_app_in_foreground();
+                    if was_bg {
+                        let _ = session.set_background(true);
+                    }
                     loop {
-                        let poll_interval = Duration::from_secs(2);
-                        if (xm4_classic || xm6) && codec_poll.is_none_or(|t: Instant| t.elapsed() >= poll_interval) {
+                        let bg = !jni_bridge::is_app_in_foreground();
+                        if bg != was_bg {
+                            was_bg = bg;
+                            let resume_pkts = session.set_background(bg);
+                            for pkt in resume_pkts {
+                                if let Err(e) = jni_bridge::write_bytes(&pkt) {
+                                    link_lost_reason = Some((e, false));
+                                    break;
+                                }
+                            }
+                            if link_lost_reason.is_some() {
+                                break;
+                            }
+                            if !bg {
+                                codec_poll = None;
+                            }
+                        }
+                        let poll_interval = Duration::from_secs(5);
+                        if !bg && (xm4_classic || xm6) && codec_poll.is_none_or(|t: Instant| t.elapsed() >= poll_interval) {
                             codec_poll = Some(Instant::now());
                             let previous = local_codec;
                             local_codec = jni_bridge::media_codec();
@@ -1377,7 +1461,18 @@ impl SonyBackend for AndroidBackend {
                             }
                         }
 
-                        match jni_bridge::read_bytes() {
+                        let wait_ms = if !session.is_idle()
+                            || session.state.protocol == ProtocolVersion::Unknown
+                            || session.state.le_audio_pending.is_some()
+                            || session.state.multipoint.route_control == RouteControl::Checking
+                        {
+                            120
+                        } else if bg {
+                            5000
+                        } else {
+                            500
+                        };
+                        match jni_bridge::read_bytes_wait(wait_ms) {
                             Ok(Some(bytes)) => {
                                 let prev_lock =
                                     session.state.multipoint.locked_playback_mac.clone();
@@ -1462,7 +1557,6 @@ impl SonyBackend for AndroidBackend {
                                 if link_lost_reason.is_some() {
                                     break;
                                 }
-                                thread::sleep(Duration::from_millis(25));
                             }
                             Err(e) => {
                                 link_lost_reason = Some((e, false));
@@ -1542,6 +1636,7 @@ impl SonyBackend for AndroidBackend {
         self.show_pairing = false;
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(WorkerCmd::Disconnect);
+            jni_bridge::wake_reader();
         }
         self.evt_rx = None;
         self.connecting = false;
@@ -1560,6 +1655,7 @@ impl SonyBackend for AndroidBackend {
         }
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(WorkerCmd::Action(action));
+            jni_bridge::wake_reader();
         }
     }
 

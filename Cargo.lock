@@ -3493,12 +3493,18 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "android_logger",
- "eframe",
  "egui",
+ "egui-winit",
+ "egui_glow",
+ "glow",
+ "glutin",
+ "glutin-winit",
  "jni 0.21.1",
  "log",
+ "raw-window-handle",
  "sony-mdr-core",
  "sony-ui",
+ "winit",
 ]
 
 [[package]]

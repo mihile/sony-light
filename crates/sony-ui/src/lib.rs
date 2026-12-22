@@ -244,6 +244,9 @@ pub trait SonyBackend {
     }
     fn update_notice_prefs(&mut self, _prefs: NoticePrefs) {}
     fn set_in_tray(&mut self, _hidden: bool) {}
+    fn is_backgrounded(&self) -> bool {
+        false
+    }
     fn take_window_command(&mut self) -> Option<WindowCommand> {
         None
     }
@@ -438,7 +441,7 @@ impl<B: SonyBackend> eframe::App for SonyLightApp<B> {
 }
 
 impl<B: SonyBackend> SonyLightApp<B> {
-    fn render(&mut self, ctx: &egui::Context) {
+    pub fn render(&mut self, ctx: &egui::Context) {
         if !self.initialized {
             theme::setup_fonts_and_style(ctx);
             self.backend.set_egui_ctx(ctx.clone());
@@ -548,9 +551,10 @@ impl<B: SonyBackend> SonyLightApp<B> {
             }
         }
 
+        let backgrounded = self.backend.is_backgrounded();
         // Discovery only observes the OS. A host must explicitly ask for MDR
         // control each time, even when music remains connected.
-        if !self.force_quit && standby && !self.backend.is_connecting() {
+        if !self.force_quit && !backgrounded && standby && !self.backend.is_connecting() {
             if had_control || self.next_scan.is_none_or(|next| next <= Instant::now()) {
                 self.backend.refresh_devices();
                 self.next_scan = Some(Instant::now() + Duration::from_secs(4));
@@ -566,12 +570,13 @@ impl<B: SonyBackend> SonyLightApp<B> {
             }
         }
 
-        // Workers wake egui on data. Keep a slow safety poll for resumed/hidden windows.
-        if self.backend.state().connected
-            || self.backend.is_connecting()
-            || self.backend.is_refreshing()
-        {
-            ctx.request_repaint_after(Duration::from_secs(1));
+        // Workers wake egui immediately on state change. Keep only a slow safety poll while visible.
+        if !backgrounded {
+            if self.backend.is_connecting() || self.backend.is_refreshing() {
+                ctx.request_repaint_after(Duration::from_secs(1));
+            } else if self.backend.state().connected {
+                ctx.request_repaint_after(Duration::from_secs(5));
+            }
         }
 
         let mut pending_actions = Vec::new();
