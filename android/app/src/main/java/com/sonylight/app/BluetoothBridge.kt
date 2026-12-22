@@ -11,6 +11,9 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.util.Log
 import java.io.ByteArrayOutputStream
@@ -208,7 +211,7 @@ object BluetoothBridge {
             device = classic.singleOrNull() ?: return ""
             le = false
         }
-        val model = normalizeSonyName(device.name.orEmpty())
+        val model = normalizeSonyName(resolvedDeviceName(device))
         if (!isLikelySony(model) || '|' in model) return ""
         val codec = when {
             le -> "LC3 (LE Audio)"
@@ -334,7 +337,8 @@ object BluetoothBridge {
             val grouped = LinkedHashMap<String, BudEntry>()
 
             for (dev in bonded) {
-                val rawName = (dev.name ?: dev.address).replace("|", " ").replace("\n", " ").trim()
+                val rawName = (resolvedDeviceName(dev).ifEmpty { dev.address })
+                    .replace("|", " ").replace("\n", " ").trim()
                 if (isLikelySony(rawName)) {
                     val conn = isDeviceConnected(dev)
                     val norm = normalizeSonyName(rawName)
@@ -389,8 +393,8 @@ object BluetoothBridge {
     fun headsetOffline(address: String): Boolean = runCatching {
         val devices = adapter()?.bondedDevices ?: return false
         val selected = devices.firstOrNull { it.address.equals(address, true) } ?: return false
-        val name = normalizeSonyName(selected.name ?: return false)
-        val peers = devices.filter { normalizeSonyName(it.name.orEmpty()).equals(name, true) }
+        val name = normalizeSonyName(resolvedDeviceName(selected).ifEmpty { return false })
+        val peers = devices.filter { normalizeSonyName(resolvedDeviceName(it)).equals(name, true) }
         peers.isNotEmpty() && peers.all { connectionState(it) == false }
     }.getOrDefault(false)
 
@@ -439,11 +443,142 @@ object BluetoothBridge {
     @JvmStatic
     fun getConnectedMac(): String = connectedMac
 
+    private val xm4LeBudRegex = Regex("^WF-1000XM4\\(LE Audio\\)_([LR])$", RegexOption.IGNORE_CASE)
+
+    @JvmStatic
+    fun rememberXm4LeMacs(rMac: String, lMac: String) {
+        val ctx = appContext ?: return
+        val r = rMac.trim().uppercase()
+        val l = lMac.trim().uppercase()
+        if (r.isEmpty() && l.isEmpty()) return
+        runCatching {
+            val ed = ctx.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE).edit()
+            if (r.isNotEmpty()) ed.putString("xm4_le_mac_r", r)
+            if (l.isNotEmpty()) ed.putString("xm4_le_mac_l", l)
+            ed.apply()
+        }
+    }
+
+    private fun savedXm4LeMacs(ctx: Context? = appContext): Pair<String, String> {
+        val c = ctx ?: return "" to ""
+        return runCatching {
+            val prefs = c.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE)
+            (prefs.getString("xm4_le_mac_r", "") ?: "").uppercase() to
+                (prefs.getString("xm4_le_mac_l", "") ?: "").uppercase()
+        }.getOrDefault("" to "")
+    }
+
+    @SuppressLint("MissingPermission")
+    internal fun isKnownXm4LeMac(ctx: Context, mac: String?): Boolean {
+        if (mac.isNullOrBlank()) return false
+        val up = mac.trim().uppercase()
+        val (r, l) = savedXm4LeMacs(ctx)
+        if (up == r || up == l) return true
+        if (Build.VERSION.SDK_INT >= 33) {
+            val cdmHit = runCatching {
+                ctx.getSystemService(android.companion.CompanionDeviceManager::class.java)
+                    ?.myAssociations.orEmpty().any { assoc ->
+                        assoc.deviceMacAddress?.toString().equals(up, true) &&
+                            assoc.displayName?.toString().orEmpty().contains("WF-1000XM4(LE Audio)", true)
+                    }
+            }.getOrDefault(false)
+            if (cdmHit) return true
+        }
+        return false
+    }
+
+    @SuppressLint("MissingPermission")
+    internal fun resolvedDeviceName(dev: BluetoothDevice, ctx: Context? = appContext): String {
+        val raw = runCatching { dev.name }.getOrNull().orEmpty().trim()
+        if (raw.isNotEmpty()) return raw
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val alias = runCatching { dev.alias }.getOrNull().orEmpty().trim()
+            if (alias.isNotEmpty()) return alias
+        }
+        val up = dev.address.uppercase()
+        val (savedR, savedL) = savedXm4LeMacs(ctx)
+        if (savedR.isNotEmpty() && up == savedR) return "WF-1000XM4(LE Audio)_R"
+        if (savedL.isNotEmpty() && up == savedL) return "WF-1000XM4(LE Audio)_L"
+        if (Build.VERSION.SDK_INT >= 33) {
+            val cdmName = runCatching {
+                ctx?.getSystemService(android.companion.CompanionDeviceManager::class.java)
+                    ?.myAssociations.orEmpty()
+                    .firstOrNull { it.deviceMacAddress?.toString().equals(up, true) }
+                    ?.displayName?.toString().orEmpty().trim()
+            }.getOrDefault("")
+            if (cdmName.isNotEmpty()) return cdmName
+        }
+        return ""
+    }
+
+    /**
+     * Locate bonded WF-1000XM4 LE Audio buds even when Android clears BluetoothDevice.name
+     * to null for disconnected LE-only bonds. Returns R-first pairs of (side, device).
+     */
+    @SuppressLint("MissingPermission")
+    internal fun resolvedXm4LeBuds(bt: BluetoothAdapter, ctx: Context? = appContext): List<Pair<String, BluetoothDevice>> {
+        val bonded = runCatching { bt.bondedDevices }.getOrNull().orEmpty()
+        if (bonded.isEmpty()) return emptyList()
+        val byAddr = bonded.associateBy { it.address.uppercase() }
+        var budR: BluetoothDevice? = null
+        var budL: BluetoothDevice? = null
+
+        // 1. Authoritative R/L MACs learned from MDR T1 40 00 or previous pairing
+        val (savedR, savedL) = savedXm4LeMacs(ctx)
+        if (savedR.isNotEmpty()) budR = byAddr[savedR]
+        if (savedL.isNotEmpty()) budL = byAddr[savedL]
+
+        // 2. Match by BluetoothDevice.name or alias and persist newly seen MACs
+        for (dev in bonded) {
+            val n = runCatching { dev.name }.getOrNull().orEmpty().trim().ifEmpty {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { dev.alias }.getOrNull().orEmpty().trim()
+                } else ""
+            }
+            val m = xm4LeBudRegex.matchEntire(n) ?: continue
+            when (m.groupValues[1].uppercase()) {
+                "R" -> if (budR == null) budR = dev
+                "L" -> if (budL == null) budL = dev
+            }
+        }
+        if (budR != null || budL != null) {
+            val rAddr = budR?.address?.uppercase().orEmpty()
+            val lAddr = budL?.address?.uppercase().orEmpty()
+            if ((rAddr.isNotEmpty() && rAddr != savedR) || (lAddr.isNotEmpty() && lAddr != savedL)) {
+                rememberXm4LeMacs(rAddr, lAddr)
+            }
+        }
+
+        val out = ArrayList<Pair<String, BluetoothDevice>>(2)
+        budR?.let { out.add("R" to it) }
+        budL?.let { if (it.address.uppercase() != budR?.address?.uppercase()) out.add("L" to it) }
+        if (out.size == 2) return out
+
+        // 3. Cold-start fallback: CompanionDeviceManager associations whose MACs are still bonded
+        // (Android can store the same CSIP group display name for both L and R buds).
+        if (Build.VERSION.SDK_INT >= 33) {
+            val cdmDevs = runCatching {
+                ctx?.getSystemService(android.companion.CompanionDeviceManager::class.java)
+                    ?.myAssociations.orEmpty()
+                    .filter { it.displayName?.toString().orEmpty().contains("WF-1000XM4(LE Audio)", true) }
+                    .mapNotNull { it.deviceMacAddress?.toString()?.uppercase()?.let { mac -> byAddr[mac] } }
+                    .distinctBy { it.address.uppercase() }
+            }.getOrDefault(emptyList())
+            for (dev in cdmDevs) {
+                if (out.any { it.second.address.equals(dev.address, true) }) continue
+                val side = if (out.none { it.first == "R" }) "R" else "L"
+                out.add(side to dev)
+                if (out.size == 2) break
+            }
+        }
+        return out
+    }
+
     @JvmStatic
     @SuppressLint("MissingPermission")
     fun xm4PairRegistered(): Boolean = runCatching {
-        val names = adapter()?.bondedDevices?.map { it.name.orEmpty().uppercase() }.orEmpty()
-        listOf("L", "R").all { "WF-1000XM4(LE AUDIO)_$it" in names }
+        val bt = adapter() ?: return false
+        resolvedXm4LeBuds(bt).size == 2
     }.getOrDefault(false)
 
     // Verified on Galaxy S25 Edge + WF-1000XM4 2.3.1: chaining _L.createBond(TRANSPORT_LE)
@@ -468,6 +603,7 @@ object BluetoothBridge {
 
         val rDev = remoteLe(rMac) ?: return false
         val lDev = remoteLe(lMac) ?: return false
+        rememberXm4LeMacs(rMac, lMac)
         if (rDev.bondState == BluetoothDevice.BOND_BONDED && lDev.bondState == BluetoothDevice.BOND_BONDED) {
             return true
         }
@@ -562,6 +698,36 @@ object BluetoothBridge {
     @JvmStatic
     fun supportsXm4Routing(): Boolean = Build.VERSION.SDK_INT >= 37
 
+    @SuppressLint("MissingPermission")
+    private fun holdTransientAudioFocus(ctx: Context): Pair<AudioManager, AudioFocusRequest>? {
+        val am = ctx.getSystemService(AudioManager::class.java) ?: return null
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener { }
+            .build()
+        val granted = runCatching { am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED }
+            .getOrDefault(false)
+        if (!granted) return null
+        // Give active media players a short window to pause before the first LE bud connects,
+        // preventing a 1-bud (#dev:1) LC3 start followed by mid-stream stereo reconfiguration.
+        repeat(6) {
+            if (!am.isMusicActive) return am to req
+            runCatching { Thread.sleep(100) }
+        }
+        return am to req
+    }
+
+    private fun releaseTransientAudioFocus(held: Pair<AudioManager, AudioFocusRequest>?) {
+        if (held == null) return
+        runCatching { held.first.abandonAudioFocusRequest(held.second) }
+    }
+
     @JvmStatic
     @SuppressLint("MissingPermission")
     fun selectXm4Route(mac: String, le: Boolean, prepare: Boolean): String {
@@ -570,15 +736,12 @@ object BluetoothBridge {
         if (Build.VERSION.SDK_INT < 37) return "블루투스 설정에서 연결할 기기를 선택하세요."
         return try {
             val classic = bt.bondedDevices.singleOrNull {
-                it.address.equals(mac, true) && normalizeSonyName(it.name.orEmpty()).equals("WF-1000XM4", true)
+                it.address.equals(mac, true) && normalizeSonyName(resolvedDeviceName(it)).equals("WF-1000XM4", true)
             } ?: return "WF-1000XM4를 먼저 등록하세요."
-            val buds = bt.bondedDevices.filter {
-                it.name.orEmpty().matches(Regex("WF-1000XM4\\(LE Audio\\)_[LR]", RegexOption.IGNORE_CASE))
-            }.sortedByDescending { it.name.uppercase() }
-            if (buds.map { it.name.last().uppercaseChar() }.distinct().size != buds.size)
-                return "동일한 이름의 XM4가 여러 대 등록되어 있습니다."
+            val resolvedBuds = resolvedXm4LeBuds(bt, ctx)
+            val buds = resolvedBuds.map { it.second }
             if (le && buds.size != 2) {
-                return if (buds.any { it.name.orEmpty().endsWith("_R", ignoreCase = true) }) {
+                return if (resolvedBuds.any { it.first == "R" }) {
                     "블루투스 설정에서 WF-1000XM4(LE Audio)_L을 등록하세요. 계속 실패하면 블루투스를 껐다 켠 뒤 다시 시도하세요."
                 } else {
                     "블루투스 설정에서 WF-1000XM4(LE Audio)_R을 먼저 등록한 뒤 _L을 등록하세요."
@@ -601,7 +764,7 @@ object BluetoothBridge {
                 val known = linked()
                 val missing = (listOf(classic) + if (le) buds else liveBuds()).filterNot {
                     it.address.uppercase() in known
-                }.map { it.name to it.address }
+                }.map { resolvedDeviceName(it, ctx).ifEmpty { it.address } to it.address }
                 MainActivity.approveRoute(missing)?.let { return it }
                 if (le && liveBuds().isNotEmpty()) return ""
                 if (!le) {
@@ -638,30 +801,35 @@ object BluetoothBridge {
             if (ready()) return ""
             if (le) Xm4LowLatency.armFromForeground(ctx, pendingConnect = true)
             else Xm4LowLatency.release(ctx)
-            var stable = 0
-            var lastRequest = ""
-            repeat(80) { tick ->
-                val next = if (le) {
-                    if (classicUp() || isDeviceConnected(classic)) "dropClassic" else "joinLe"
-                } else if (liveBuds().isNotEmpty()) "dropLe" else "joinClassic"
-                if (next != lastRequest || tick % 16 == 0) {
-                    lastRequest = next
-                    if (le) {
-                        if (classicUp() || isDeviceConnected(classic)) request(classic, "disconnect")
-                        else buds.firstOrNull { !EarbudLinkReceiver.leConnected(it) }?.let { request(it, "connect") }
-                    } else {
-                        val remaining = liveBuds()
-                        if (remaining.isNotEmpty()) remaining.forEach { request(it, "disconnect") }
-                        else if (!classicUp() && leDown()) request(classic, "connect")
+            val heldFocus = if (le) holdTransientAudioFocus(ctx) else null
+            try {
+                var stable = 0
+                var lastRequest = ""
+                repeat(80) { tick ->
+                    val next = if (le) {
+                        if (classicUp() || isDeviceConnected(classic)) "dropClassic" else "joinLe"
+                    } else if (liveBuds().isNotEmpty()) "dropLe" else "joinClassic"
+                    if (next != lastRequest || tick % 16 == 0) {
+                        lastRequest = next
+                        if (le) {
+                            if (classicUp() || isDeviceConnected(classic)) request(classic, "disconnect")
+                            else buds.firstOrNull { !EarbudLinkReceiver.leConnected(it) }?.let { request(it, "connect") }
+                        } else {
+                            val remaining = liveBuds()
+                            if (remaining.isNotEmpty()) remaining.forEach { request(it, "disconnect") }
+                            else if (!classicUp() && leDown()) request(classic, "connect")
+                        }
                     }
+                    Thread.sleep(250)
+                    stable = if (ready()) stable + 1 else 0
+                    if (stable >= 5) return ""
                 }
-                Thread.sleep(250)
-                stable = if (ready()) stable + 1 else 0
-                if (stable >= 5) return ""
+                if (le) Xm4LowLatency.release(ctx)
+                return if (le) "LE 오디오 연결을 확인하지 못했습니다. LE 오디오 설정과 양쪽 등록을 확인하세요."
+                else "일반 블루투스 연결을 확인하지 못했습니다."
+            } finally {
+                releaseTransientAudioFocus(heldFocus)
             }
-            if (le) Xm4LowLatency.release(ctx)
-            if (le) "LE 오디오 연결을 확인하지 못했습니다. LE 오디오 설정과 양쪽 등록을 확인하세요."
-            else "일반 블루투스 연결을 확인하지 못했습니다."
         } catch (e: Exception) {
             Log.w(TAG, "XM4 route failed", e)
             "XM4 연결 전환에 실패했습니다. 다시 시도해 주세요."
@@ -1246,7 +1414,7 @@ object BluetoothBridge {
         }
         // A battery GATT session can survive a switch back to Classic.
         if (anyAlive && Build.VERSION.SDK_INT >= 33 && devices.any {
-                normalizeSonyName(it.name.orEmpty()).equals("WF-1000XM4", true)
+                normalizeSonyName(resolvedDeviceName(it)).equals("WF-1000XM4", true)
             }) {
             anyAlive = Xm4Live.connected(appContext, devices)
             if (appContext?.let { Xm4Live.routed(it, devices) } == true) parts.add("lc3=1")
@@ -1260,14 +1428,14 @@ object BluetoothBridge {
         val bt = adapter() ?: return ""
         return try {
             val primary = bt.getRemoteDevice(mac)
-            val targetNorm = normalizeSonyName(primary.name ?: "").uppercase()
+            val targetNorm = normalizeSonyName(resolvedDeviceName(primary)).uppercase()
             if (targetNorm.isEmpty() || !isLikelySony(targetNorm)) return ""
             val candidates = ArrayList<BluetoothDevice>()
             candidates.add(primary)
             val bonded = bt.bondedDevices ?: emptySet()
             for (dev in bonded) {
                 if (dev.address.equals(mac, ignoreCase = true)) continue
-                if (normalizeSonyName(dev.name ?: "").uppercase() == targetNorm) {
+                if (normalizeSonyName(resolvedDeviceName(dev)).uppercase() == targetNorm) {
                     candidates.add(dev)
                 }
             }
@@ -1275,17 +1443,25 @@ object BluetoothBridge {
             val classic = candidates.firstOrNull { hasMdrUuid(it) } ?: return ""
             val xm4 = targetNorm == "WF-1000XM4" && Build.VERSION.SDK_INT >= 33
             if (isDeviceConnected(classic) && !xm4) return ""
-            val leaBuds = candidates.filter {
-                val n = (it.name ?: "").lowercase()
-                n.contains("(le audio)")
-            }.sortedBy { it.address }
-            if (leaBuds.isEmpty() || leaBuds.none { isDeviceConnected(it) }) return ""
+            val leaBuds: List<Pair<String, BluetoothDevice>> = if (xm4) {
+                resolvedXm4LeBuds(bt).map { (side, dev) ->
+                    "WF-1000XM4(LE Audio)_$side" to dev
+                }
+            } else {
+                candidates.filter {
+                    resolvedDeviceName(it).lowercase().contains("(le audio)")
+                }.sortedBy { it.address }.map { dev ->
+                    resolvedDeviceName(dev).ifEmpty { dev.address } to dev
+                }
+            }
+            val budDevs = leaBuds.map { it.second }
+            if (budDevs.isEmpty() || budDevs.none { isDeviceConnected(it) }) return ""
             if (xm4 && a2dp?.connectedDevices?.contains(classic) == true &&
-                appContext?.let { Xm4Live.routed(it, leaBuds) } != true) return ""
-            if (xm4 && !Xm4Live.connected(appContext, leaBuds)) return ""
-            val spec = leaBuds.joinToString(";") {
-                val safeName = (it.name ?: it.address).replace("|", " ").replace(";", " ").replace("=", " ")
-                "$safeName=${it.address}"
+                appContext?.let { Xm4Live.routed(it, budDevs) } != true) return ""
+            if (xm4 && !Xm4Live.connected(appContext, budDevs)) return ""
+            val spec = leaBuds.joinToString(";") { (label, dev) ->
+                val safeName = label.replace("|", " ").replace(";", " ").replace("=", " ")
+                "$safeName=${dev.address}"
             }
             "${classic.address}|$spec"
         } catch (_: Throwable) {

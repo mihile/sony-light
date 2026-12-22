@@ -54,6 +54,13 @@ class StreamHealthTest {
         assertNull(parse(dump().replace("target state: STREAMING", "target state: IDLE"))?.missing)
         assertNull(parse(dump().replace("2 connected", "1 connected"))?.missing)
     }
+
+    @Test fun gameLowLatencyContextRecognizedForXm4() {
+        val single = parse(dump().replace("MEDIA", "GAME"))
+        assertEquals(left.address, single?.missing)
+        val stereo = parse(dump(on, on).replace("MEDIA", "GAME"))
+        assertTrue(stereo!!.stereo)
+    }
     @Test fun twoConsecutiveSamplesAndAbortOnPause() {
         val policy = StreamPolicy()
         val single = parse(dump())

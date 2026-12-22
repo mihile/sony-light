@@ -171,6 +171,20 @@ mod jni_bridge {
         }).unwrap_or(false)
     }
 
+    pub fn remember_xm4_le_macs(r_mac: &str, l_mac: &str) {
+        let _ = with_bridge(|env, cls| {
+            let jr = env.new_string(r_mac).map_err(|e| e.to_string())?;
+            let jl = env.new_string(l_mac).map_err(|e| e.to_string())?;
+            let _ = env.call_static_method(
+                cls,
+                "rememberXm4LeMacs",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&jr), JValue::Object(&jl)],
+            );
+            Ok(())
+        });
+    }
+
     pub fn supports_xm4_routing() -> bool {
         with_bridge(|env, cls| {
             env.call_static_method(cls, "supportsXm4Routing", "()Z", &[])
@@ -624,6 +638,9 @@ fn open_bridge_session(classic_mac: &str, label: &str) -> Result<MdrSession, Str
         jni_bridge::disconnect();
         return Err("이어버드가 제어 요청에 응답하지 않습니다.".into());
     }
+    if let Some((r_mac, l_mac)) = &session.state.xm4_le_macs {
+        jni_bridge::remember_xm4_le_macs(r_mac, l_mac);
+    }
     Ok(session)
 }
 
@@ -655,6 +672,23 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
         }
         let s = session.ok_or("양쪽 이어버드를 확인하지 못했습니다. 다른 기기의 연결을 잠시 끊고 다시 시도하세요.")?;
         let le_macs = s.state.xm4_le_macs.clone();
+        if let Some((r_mac, l_mac)) = &le_macs {
+            jni_bridge::remember_xm4_le_macs(r_mac, l_mac);
+        }
+        // Guard against Android reporting null names for already-bonded LE buds:
+        // now that MDR T1 40 00 supplied the exact R/L MACs, re-check bond state
+        // before sending 4C 00 02 (which enters "Bluetooth pairing" mode).
+        if setup && route != AudioRoute::LePairing && jni_bridge::xm4_pair_registered() {
+            log::info!("XM4 LE buds already bonded by MAC; skipping 4C 00 02 pairing mode");
+            let mode_changed = set_xm4_mode(s, true)?;
+            jni_bridge::disconnect();
+            if mode_changed {
+                thread::sleep(Duration::from_millis(3300));
+            }
+            jni_bridge::select_xm4_route(mac, true, true)?;
+            jni_bridge::select_xm4_route(mac, true, false)?;
+            return Ok(true);
+        }
         let result = start_xm4_le_pairing(s);
         jni_bridge::disconnect();
         // Do NOT reconnect Classic here — reconnecting immediately cancels LE pairing mode.
@@ -1316,6 +1350,7 @@ impl SonyBackend for AndroidBackend {
 
                 let mut link_lost_reason: Option<(String, bool)> = None;
                 let mut reported_charging = None;
+                let mut saved_xm4_le_macs = false;
                 let xm4_classic = !label.contains("BLE") && name.eq_ignore_ascii_case("WF-1000XM4");
                 let xm6 = sony_ui::normalize_sony_name(&name).eq_ignore_ascii_case("WF-1000XM6");
                 let mut codec_poll: Option<Instant> = None;
@@ -1491,6 +1526,12 @@ impl SonyBackend for AndroidBackend {
                                     if reported_charging != Some(charging) {
                                         jni_bridge::report_bud_charging(charging);
                                         reported_charging = Some(charging);
+                                    }
+                                }
+                                if let Some((r_mac, l_mac)) = &session.state.xm4_le_macs {
+                                    if !saved_xm4_le_macs {
+                                        jni_bridge::remember_xm4_le_macs(r_mac, l_mac);
+                                        saved_xm4_le_macs = true;
                                     }
                                 }
                                 if session.state.multipoint.locked_playback_mac != prev_lock {

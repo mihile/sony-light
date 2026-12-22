@@ -66,7 +66,9 @@ class EarbudLinkReceiver : BroadcastReceiver() {
             == BluetoothDevice.TRANSPORT_BREDR) return
         val bud = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
             ?: return
-        if (runCatching { Xm4LowLatency.isXm4LeName(bud.name) }.getOrDefault(false)) {
+        if (runCatching { Xm4LowLatency.isXm4LeName(bud.name) }.getOrDefault(false)
+            || BluetoothBridge.isKnownXm4LeMac(context, bud.address)
+        ) {
             if (intent.action == BluetoothDevice.ACTION_ACL_CONNECTED) {
                 Xm4LowLatency.onXm4AclConnected(context)
             } else {

@@ -116,7 +116,9 @@ internal object Xm4LowLatency {
         if (!hasBtConnect(context)) return emptyList()
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return emptyList()
         return runCatching {
-            adapter.bondedDevices.orEmpty().filter { isXm4LeName(it.name) }
+            val resolved = BluetoothBridge.resolvedXm4LeBuds(adapter, context).map { it.second }
+            if (resolved.isNotEmpty()) resolved
+            else adapter.bondedDevices.orEmpty().filter { isXm4LeName(it.name) }
         }.getOrDefault(emptyList())
     }
 

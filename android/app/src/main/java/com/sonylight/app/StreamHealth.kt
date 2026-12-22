@@ -26,7 +26,9 @@ internal data class StreamHealth(
                 .map { it.trim() }.filter { it.isNotEmpty() }.take(160)
                 .dropWhile { !it.contains(group) }.drop(1)
                 .takeWhile { !it.contains("Group (gID)") && !it.contains("PACS [") }.toList()
-            val media = section.any { it == "Configuration context type: MEDIA" } &&
+            val media = section.any {
+                it == "Configuration context type: MEDIA" || it == "Configuration context type: GAME"
+            } &&
                 section.any { it.startsWith("Current state: STREAMING ") && it.contains("target state: STREAMING ") } &&
                 section.any { it.matches(Regex("""Num of devices:\s*2 \(2 connected\)""")) }
             val endpoints = mutableMapOf<String, Pair<String, Boolean>>()
