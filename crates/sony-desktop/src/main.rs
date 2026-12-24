@@ -18,39 +18,29 @@ use bt_windows::{send_tray_nc_mode, SharedEguiCtx, TrayActionSender, WindowsBack
 use sony_mdr_core::NcAsmMode;
 use sony_ui::{SonyLightApp, WindowCommand};
 
-fn generate_icon_rgba(size: u32) -> Vec<u8> {
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let s = size as f32;
-    let half = s * 0.5;
-    let outer_r = s * 0.46;
-    let ring_r = s * 0.43;
-    let band_outer = s * 0.30;
-    let band_inner = s * 0.22;
+const APP_ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 + 0.5 - half;
-            let dy = y as f32 + 0.5 - half;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * size + x) * 4) as usize;
-            if dist <= outer_r {
-                let arch = dist >= band_inner && dist <= band_outer && dy <= s * 0.05;
-                let left_cup =
-                    dx >= -s * 0.32 && dx <= -s * 0.18 && dy >= -s * 0.02 && dy <= s * 0.21;
-                let right_cup =
-                    dx >= s * 0.18 && dx <= s * 0.32 && dy >= -s * 0.02 && dy <= s * 0.21;
-                let rim = dist >= ring_r;
-                if arch || left_cup || right_cup {
-                    rgba[idx..idx + 4].copy_from_slice(&[197, 164, 109, 255]);
-                } else if rim {
-                    rgba[idx..idx + 4].copy_from_slice(&[58, 58, 62, 255]);
-                } else {
-                    rgba[idx..idx + 4].copy_from_slice(&[22, 22, 24, 255]);
+#[cfg(windows)]
+fn downsample_icon_64_to_32() -> Vec<u8> {
+    let mut out = vec![0u8; 32 * 32 * 4];
+    for y in 0..32 {
+        for x in 0..32 {
+            let mut sum = [0u32; 4];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let src = (((y * 2 + dy) * 64 + (x * 2 + dx)) * 4) as usize;
+                    for c in 0..4 {
+                        sum[c] += APP_ICON_64_RGBA[src + c] as u32;
+                    }
                 }
+            }
+            let dst = (y * 32 + x) * 4;
+            for c in 0..4 {
+                out[dst + c] = (sum[c] / 4) as u8;
             }
         }
     }
-    rgba
+    out
 }
 
 #[cfg(windows)]
@@ -110,7 +100,7 @@ fn setup_tray(
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_quit);
 
-    let rgba = generate_icon_rgba(32);
+    let rgba = downsample_icon_64_to_32();
     let icon = Icon::from_rgba(rgba, 32, 32).ok()?;
     let tray = TrayIconBuilder::new()
         .with_tooltip("Sony Light")
@@ -191,7 +181,7 @@ fn main() -> eframe::Result<()> {
     let tray_icon = setup_tray(shared_tx.clone(), win_cmd_tx, shared_ctx.clone());
 
     let icon_data = egui::IconData {
-        rgba: generate_icon_rgba(64),
+        rgba: APP_ICON_64_RGBA.to_vec(),
         width: 64,
         height: 64,
     };

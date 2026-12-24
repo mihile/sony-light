@@ -5,7 +5,7 @@ use egui::{Color32, CornerRadius, RichText, Stroke, Ui, Vec2};
 use sony_mdr_core::*;
 
 use crate::theme::{
-    action_button, battery_bar, card, centered_button, hairline, paint_padlock, playback_button,
+    action_button, battery_bar, card, centered_button, hairline, locked_cards_scope, paint_padlock, playback_button,
     playback_marker, reveal, sony_slider, spec_tag, toggle_switch, underline_tab, BG_CANVAS,
     BORDER_HAIRLINE, DIVIDER, SONY_AMBER, SONY_BLUE, SONY_BRONZE, SONY_LOW_RED, SURFACE_CONTROL,
     SURFACE_TRACK, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
@@ -216,15 +216,6 @@ fn draw_le_lock_hint(ui: &mut Ui) {
     ui.add_space(6.0);
 }
 
-fn locked_section(ui: &mut Ui, locked: bool, body: impl FnOnce(&mut Ui)) {
-    ui.add_enabled_ui(!locked, |ui| {
-        if locked {
-            ui.multiply_opacity(0.62);
-        }
-        body(ui);
-    });
-}
-
 // =============================================================================
 // TAB 1: SOUND (ANC / Ambient Sound / Speak-to-Chat)
 // =============================================================================
@@ -238,17 +229,23 @@ pub fn draw_sound_tab(
     if le_audio_locked {
         draw_le_lock_hint(ui);
     }
-    locked_section(ui, le_audio_locked, |ui| {
-        draw_ncasm_card(ui, state, le_audio_locked, actions);
-        if state.equalizer.supported || state.dsee_supported {
-            ui.add_space(10.0);
-            draw_eq_and_dsee_card(ui, state, actions);
-        }
-        if state.speak_to_chat.supported {
-            ui.add_space(10.0);
-            draw_speak_to_chat_card(ui, state, actions);
-        }
-    });
+    locked_cards_scope(
+        ui,
+        "sound_locked",
+        le_audio_locked,
+        "일반 블루투스로 전환 후 변경하세요.",
+        |ui| {
+            draw_ncasm_card(ui, state, le_audio_locked, actions);
+            if state.equalizer.supported || state.dsee_supported {
+                ui.add_space(10.0);
+                draw_eq_and_dsee_card(ui, state, actions);
+            }
+            if state.speak_to_chat.supported {
+                ui.add_space(10.0);
+                draw_speak_to_chat_card(ui, state, actions);
+            }
+        },
+    );
 }
 
 fn draw_eq_and_dsee_card(ui: &mut Ui, state: &DeviceState, actions: &mut Vec<DeviceAction>) {
@@ -873,6 +870,10 @@ pub fn draw_connect_tab(
     le_audio_locked: bool,
     request_xm4_le_switch: &mut bool,
     requested_route: &mut Option<crate::AudioRoute>,
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+    xm4_le_profile: Option<crate::Xm4LeProfile>,
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+    next_xm4_le_profile: &mut Option<crate::Xm4LeProfile>,
     actions: &mut Vec<DeviceAction>,
     toast: &mut Option<String>,
 ) {
@@ -960,7 +961,7 @@ pub fn draw_connect_tab(
                     TEXT_MUTED,
                 ),
                 None if is_xm4 && enabled => (
-                    "LE 오디오가 활성화되어 있어 멀티포인트가 비활성화됩니다.",
+                    "",
                     TEXT_MUTED,
                 ),
                 None if is_xm4 => (
@@ -972,18 +973,8 @@ pub fn draw_connect_tab(
             ui.horizontal(|ui| {
                 toggle_caption(ui, |ui| {
                     ui.label(RichText::new("LE 오디오 (LC3)").size(15.0).strong());
-                    ui.label(RichText::new(subtitle).size(11.5).color(sub_color));
-                    if is_xm4
-                        && active
-                        && state.le_audio_pending.is_none()
-                        && state.le_audio_changeable
-                        && !state.le_audio_failed
-                    {
-                        ui.label(
-                            RichText::new("LE 오디오가 활성화되어 있어 멀티포인트가 비활성화됩니다.")
-                                .size(11.5)
-                                .color(TEXT_MUTED),
-                        );
+                    if !subtitle.is_empty() {
+                        ui.label(RichText::new(subtitle).size(11.5).color(sub_color));
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1011,6 +1002,19 @@ pub fn draw_connect_tab(
                         *requested_route = Some(if active { crate::AudioRoute::Classic } else { crate::AudioRoute::Lc3 });
                     }
                 });
+                #[cfg(target_os = "android")]
+                if let Some(current_profile) = xm4_le_profile {
+                    ui.add_space(9.0);
+                    hairline(ui);
+                    ui.add_space(8.0);
+                    draw_xm4_le_profile_row(ui, current_profile, next_xm4_le_profile, "xm4_le_profile_connect");
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new("재생에 문제가 있을 때 변경하세요.")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                }
                 #[cfg(target_os = "android")]
                 {
                     ui.add_space(7.0);
@@ -1040,7 +1044,17 @@ pub fn draw_connect_tab(
         && (state.le_audio == Some(true)
             || state.le_audio_pending == Some(true)
             || xm4_le_active(state));
-    locked_section(ui, le_audio_locked || xm4_multipoint_locked, |ui| {
+    let connect_lock_msg = if xm4_multipoint_locked {
+        "LE 오디오 사용 중에는 사용할 수 없습니다."
+    } else {
+        "일반 블루투스로 전환 후 변경하세요."
+    };
+    locked_cards_scope(
+        ui,
+        "connect_locked",
+        le_audio_locked || xm4_multipoint_locked,
+        connect_lock_msg,
+        |ui| {
         let setting = state.general_settings.iter().find_map(|setting| {
             match (setting.title.as_str(), &setting.value) {
                 ("MULTIPOINT_SETTING", GeneralSettingValue::Bool(enabled)) => Some((setting.slot, *enabled)),
@@ -1483,6 +1497,51 @@ pub(super) fn draw_notice_reset_row(
     });
 }
 
+#[cfg(test)]
+mod locked_shake_tests {
+    use crate::theme::locked_card_feedback;
+
+    #[test]
+    fn card_feedback_shakes_glows_and_fades_out() {
+        assert_eq!(locked_card_feedback(1.0, None), (0.0, 0.0, 0.0, false));
+        let (dx, alpha, glow, active) = locked_card_feedback(1.024, Some(1.0));
+        assert!(active && dx.abs() > 2.5 && alpha > 0.1 && glow > 0.2);
+        let (dx_late, alpha_late, _, active_late) = locked_card_feedback(3.1, Some(1.0));
+        assert!(active_late && dx_late == 0.0 && alpha_late > 0.0 && alpha_late < 1.0);
+        assert_eq!(locked_card_feedback(4.0, Some(1.0)), (0.0, 0.0, 0.0, false));
+    }
+}
+
+#[cfg(target_os = "android")]
+fn draw_xm4_le_profile_row(
+    ui: &mut Ui,
+    current: crate::Xm4LeProfile,
+    selected_out: &mut Option<crate::Xm4LeProfile>,
+    id_salt: &str,
+) {
+    let mut picked = current;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("프로파일").size(13.5).color(TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(current.label_ko())
+                .width(178.0)
+                .show_ui(ui, |ui| {
+                    for opt in crate::Xm4LeProfile::ALL {
+                        let label = if opt == crate::Xm4LeProfile::LowLatencyLeftFirst {
+                            format!("{} (권장)", opt.label_ko())
+                        } else {
+                            opt.label_ko().to_string()
+                        };
+                        if ui.selectable_value(&mut picked, opt, label).changed() {
+                            *selected_out = Some(picked);
+                        }
+                    }
+                });
+        });
+    });
+}
+
 pub(super) fn draw_desktop_options(ui: &mut Ui, next: &mut crate::DesktopPrefs) {
     ui.horizontal(|ui| {
         toggle_caption(ui, |ui| {
@@ -1521,7 +1580,12 @@ pub fn draw_system_tab(
     if le_audio_locked {
         draw_le_lock_hint(ui);
     }
-    locked_section(ui, le_audio_locked, |ui| {
+    locked_cards_scope(
+        ui,
+        "system_locked",
+        le_audio_locked,
+        "일반 블루투스로 전환 후 변경하세요.",
+        |ui| {
     // 1. Battery Care Card
     if state.battery_care.supported {
         let bc = &state.battery_care;

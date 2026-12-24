@@ -1,0 +1,52 @@
+--- a/system/bta/le_audio/device_groups.cc
++++ b/system/bta/le_audio/device_groups.cc
+@@ -763,6 +763,20 @@
+   uint32_t preferred_delay_min = delay_min;
+   uint32_t preferred_delay_max = delay_max;
+ 
++  // Local A/B test. Replace both placeholders in a private build only.
++  // Require both buds so a different group or a single bud keeps stock behavior.
++  RawAddress left{}, right{};
++  const auto context = GetConfigurationContextType();
++  const bool test_pair = direction == types::kLeAudioDirectionSink &&
++                         (context == types::LeAudioContextType::GAME ||
++                          context == types::LeAudioContextType::MEDIA) &&
++                         RawAddress::FromString("@XM4_LEFT@", left) &&
++                         RawAddress::FromString("@XM4_RIGHT@", right) &&
++                         !left.IsEmpty() && !right.IsEmpty() && left != right;
++  bool left_active = false;
++  bool right_active = false;
++  bool other_active = false;
++
+   LeAudioDevice* leAudioDevice = GetFirstActiveDevice();
+   log::assert_that(leAudioDevice, "Shouldn't be called without an active device.");
+ 
+@@ -770,6 +784,12 @@
+     struct ase* ase = leAudioDevice->GetFirstActiveAseByDirection(direction);
+     if (!ase) {
+       continue;  // device has no active ASEs in this direction
++    }
++
++    if (test_pair) {
++      left_active |= leAudioDevice->address_ == left;
++      right_active |= leAudioDevice->address_ == right;
++      other_active |= leAudioDevice->address_ != left && leAudioDevice->address_ != right;
+     }
+ 
+     do {
+@@ -794,6 +814,15 @@
+       }
+     } while ((ase = leAudioDevice->GetNextActiveAseWithSameDirection(ase)));
+   } while ((leAudioDevice = GetNextActiveDevice(leAudioDevice)));
++
++  // Keep all range checks and return the same value to QoS and remote-delay reporting.
++  constexpr uint32_t kTestDelayUs = 40000;
++  if (test_pair && left_active && right_active && !other_active &&
++      delay_min <= kTestDelayUs && kTestDelayUs <= delay_max &&
++      preferred_delay_min <= kTestDelayUs && kTestDelayUs <= preferred_delay_max) {
++    *delay = kTestDelayUs;
++    return true;
++  }
+ 
+   if (preferred_delay_min <= preferred_delay_max && preferred_delay_min >= delay_min &&
+       preferred_delay_min <= delay_max) {

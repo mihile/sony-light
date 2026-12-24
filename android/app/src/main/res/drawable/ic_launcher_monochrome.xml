@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Open 1000X ring -->
+    <path
+        android:pathData="M67.4,40.6 A19,19 0 1 0 67.4,67.4"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="5.4"
+        android:fillColor="@android:color/transparent" />
+    <!-- Center acoustic disc -->
+    <path
+        android:pathData="M54,43 A11,11 0 1 0 54,65 A11,11 0 1 0 54,43 Z"
+        android:fillColor="#FF000000" />
+    <!-- Twin soundwave arcs -->
+    <path
+        android:pathData="M71.5,43.0 A18.5,18.5 0 0 1 71.5,65.0"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2.0"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+    <path
+        android:pathData="M75.5,39.5 A23,23 0 0 1 75.5,68.5"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+</vector>

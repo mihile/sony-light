@@ -73,6 +73,7 @@ class EarbudLinkReceiver : BroadcastReceiver() {
                 Xm4LowLatency.onXm4AclConnected(context)
             } else {
                 Xm4LowLatency.onXm4AclDisconnected(context)
+                Xm4AutoReconnect.syncWatcher(context)
             }
             return
         }

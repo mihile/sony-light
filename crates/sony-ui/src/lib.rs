@@ -213,6 +213,64 @@ impl<'a> HeaderCodec<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Xm4LeProfile {
+    LowLatencyLeftFirst,
+    LowLatencyOsDefault,
+    HighReliabilityLeftFirst,
+    HighReliabilityOsDefault,
+}
+
+impl Xm4LeProfile {
+    pub const ALL: [Self; 4] = [
+        Self::LowLatencyLeftFirst,
+        Self::LowLatencyOsDefault,
+        Self::HighReliabilityLeftFirst,
+        Self::HighReliabilityOsDefault,
+    ];
+
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::LowLatencyLeftFirst,
+            1 => Self::LowLatencyOsDefault,
+            2 => Self::HighReliabilityLeftFirst,
+            3 => Self::HighReliabilityOsDefault,
+            _ => Self::LowLatencyLeftFirst,
+        }
+    }
+
+    pub fn to_code(self) -> i32 {
+        match self {
+            Self::LowLatencyLeftFirst => 0,
+            Self::LowLatencyOsDefault => 1,
+            Self::HighReliabilityLeftFirst => 2,
+            Self::HighReliabilityOsDefault => 3,
+        }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            Self::LowLatencyLeftFirst => "저지연 (10ms) · L→R",
+            Self::LowLatencyOsDefault => "저지연 (10ms) · 기본",
+            Self::HighReliabilityLeftFirst => "고신뢰도 (20ms) · L→R",
+            Self::HighReliabilityOsDefault => "고신뢰도 (20ms) · 기본",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamRecoveryState {
+    pub supported: bool,
+    pub has_diagnostics: bool,
+    pub pair_ready: bool,
+    pub left_associated: bool,
+    pub right_associated: bool,
+    pub left_mac: String,
+    pub right_mac: String,
+    pub auto_enabled: bool,
+    pub status: String,
+}
+
 pub trait SonyBackend {
     fn refresh_devices(&mut self);
     fn is_refreshing(&self) -> bool {
@@ -230,7 +288,14 @@ pub trait SonyBackend {
     fn is_connecting(&self) -> bool;
     fn last_error(&self) -> Option<&str>;
     fn clear_error(&mut self);
-    fn open_stream_recovery(&self) {}
+    fn xm4_le_profile(&self) -> Option<Xm4LeProfile> { None }
+    fn set_xm4_le_profile(&mut self, _profile: Xm4LeProfile) {}
+    fn take_ui_toast(&mut self) -> Option<String> { None }
+    fn stream_recovery_state(&self) -> Option<StreamRecoveryState> { None }
+    fn set_stream_recovery_auto(&mut self, _enabled: bool) {}
+    fn associate_stream_recovery(&mut self) {}
+    fn reconnect_stream_bud(&mut self, _mac: String) {}
+    fn take_open_stream_recovery(&mut self) -> bool { false }
     fn xm4_needs_pairing(&self) -> bool { false }
     fn take_xm4_pairing_notice(&mut self) -> bool { false }
     fn open_bluetooth_settings(&self) {}
@@ -373,6 +438,8 @@ pub struct SonyLightApp<B: SonyBackend> {
     mobile_fling: MobileFling,
     playback_request: Option<PlaybackRequest>,
     show_app_settings: bool,
+    show_stream_recovery: bool,
+    confirm_reconnect_bud: Option<(String, String)>,
     recording: Option<usize>,
     confirm_power_off: bool,
     confirm_unpair: Option<PairedDevice>,
@@ -405,6 +472,8 @@ impl<B: SonyBackend> SonyLightApp<B> {
             mobile_fling: MobileFling::default(),
             playback_request: None,
             show_app_settings: false,
+            show_stream_recovery: false,
+            confirm_reconnect_bud: None,
             recording: None,
             confirm_power_off: false,
             confirm_unpair: None,
@@ -495,6 +564,13 @@ impl<B: SonyBackend> SonyLightApp<B> {
 
         let had_control = self.backend.state().connected && !self.backend.state().audio_only;
         self.backend.poll();
+        if let Some(msg) = self.backend.take_ui_toast() {
+            self.show_toast(&msg);
+        }
+        if self.backend.take_open_stream_recovery() {
+            self.show_stream_recovery = true;
+            self.confirm_reconnect_bud = None;
+        }
         if self.backend.take_xm4_pairing_notice() {
             self.xm4_first_setup = false;
             self.xm4_pairing_dont_show = false;
@@ -581,6 +657,8 @@ impl<B: SonyBackend> SonyLightApp<B> {
 
         let mut pending_actions = Vec::new();
         let mut new_toast: Option<String> = None;
+        let mut next_xm4_le_profile: Option<Xm4LeProfile> = None;
+        let xm4_le_profile = self.backend.xm4_le_profile();
         if let Some((mac, started, refreshed)) = self.removing.as_mut() {
             let mp = &self.backend.state().multipoint;
             if mp.route_received && !mp.devices.iter().any(|d| d.mac == *mac) {
@@ -871,6 +949,8 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                             le_audio_locked,
                                             &mut request_xm4_le_switch,
                                             &mut requested_route,
+                                            xm4_le_profile,
+                                            &mut next_xm4_le_profile,
                                             &mut pending_actions,
                                             &mut new_toast,
                                         );
@@ -961,14 +1041,16 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                                 ui.set_max_width((ui.available_width() - 72.0).max(90.0));
                                                 ui.label(RichText::new("연결 오류 복구").size(15.0).strong());
                                                 ui.label(
-                                                    RichText::new("한쪽 이어버드 소리 끊김을 감지해 재연결합니다.")
+                                                    RichText::new("한쪽 소리 끊김을 감지해 재연결합니다.")
                                                         .size(11.5)
                                                         .color(TEXT_MUTED),
                                                 );
                                             });
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 if action_button(ui, "설정", false) {
-                                                    self.backend.open_stream_recovery();
+                                                    self.show_app_settings = false;
+                                                    self.show_stream_recovery = true;
+                                                    self.confirm_reconnect_bud = None;
                                                 }
                                             });
                                         });
@@ -983,6 +1065,141 @@ impl<B: SonyBackend> SonyLightApp<B> {
             }
         }
 
+        if let Some(profile) = next_xm4_le_profile {
+            if Some(profile) != xm4_le_profile {
+                self.backend.set_xm4_le_profile(profile);
+                new_toast = Some(format!("{} 적용 중…", profile.label_ko()));
+            }
+        }
+        if self.show_stream_recovery {
+            let rec = self.backend.stream_recovery_state().unwrap_or_default();
+            let mut close = false;
+            let mut toggle_auto: Option<bool> = None;
+            let mut do_assoc = false;
+            let mut do_reconnect: Option<String> = None;
+            let mut open_bt = false;
+            let width = (ctx.screen_rect().width() - 32.0).clamp(240.0, 380.0);
+            let modal = egui::Modal::new(egui::Id::new("stream_recovery_modal"))
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.set_width(width);
+                    egui::Frame::new()
+                        .fill(SURFACE_CARD)
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .stroke(egui::Stroke::new(1.0, Color32::from_gray(64)))
+                        .shadow(egui::Shadow {
+                            offset: [0, 10],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_black_alpha(125),
+                        })
+                        .inner_margin(egui::Margin::symmetric(16, 14))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("연결 오류 복구").size(15.5).strong());
+                            ui.add_space(4.0);
+                            let summary = if !rec.has_diagnostics {
+                                "진단 권한이 없어 기본 복구만 동작합니다."
+                            } else if !rec.supported {
+                                "수동 재연결은 Android 17 이상에서 지원합니다."
+                            } else if !rec.pair_ready {
+                                "양쪽 이어버드를 연결하고 재생하면 상태를 표시합니다."
+                            } else if !rec.status.is_empty() {
+                                rec.status.as_str()
+                            } else {
+                                "정상"
+                            };
+                            ui.label(RichText::new(summary).size(12.0).color(TEXT_MUTED));
+                            if let Some((side, mac)) = self.confirm_reconnect_bud.clone() {
+                                ui.add_space(12.0);
+                                hairline(ui);
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(format!("{side} 이어버드를 재연결할까요? 재생이 잠시 끊깁니다."))
+                                        .size(12.5)
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    if action_button(ui, "취소", false) {
+                                        self.confirm_reconnect_bud = None;
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if action_button(ui, "재연결", true) {
+                                            do_reconnect = Some(mac);
+                                            self.confirm_reconnect_bud = None;
+                                        }
+                                    });
+                                });
+                            } else {
+                                if rec.supported && rec.pair_ready {
+                                    let assoc_count = rec.left_associated as u8 + rec.right_associated as u8;
+                                    ui.add_space(10.0);
+                                    hairline(ui);
+                                    ui.add_space(10.0);
+                                    let mut auto_on = rec.auto_enabled;
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("자동 복구").size(14.0).strong());
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if theme::toggle_switch(ui, &mut auto_on).changed() {
+                                                toggle_auto = Some(auto_on);
+                                            }
+                                        });
+                                    });
+                                    if assoc_count < 2 {
+                                        ui.add_space(8.0);
+                                        if action_button(
+                                            ui,
+                                            &format!("기기 연동 승인 ({assoc_count}/2)"),
+                                            true,
+                                        ) {
+                                            do_assoc = true;
+                                        }
+                                    } else {
+                                        ui.add_space(8.0);
+                                        ui.columns(2, |cols| {
+                                            if action_button(&mut cols[0], "왼쪽 재연결", false) {
+                                                self.confirm_reconnect_bud = Some(("왼쪽".into(), rec.left_mac.clone()));
+                                            }
+                                            if action_button(&mut cols[1], "오른쪽 재연결", false) {
+                                                self.confirm_reconnect_bud = Some(("오른쪽".into(), rec.right_mac.clone()));
+                                            }
+                                        });
+                                    }
+                                }
+                                ui.add_space(12.0);
+                                ui.horizontal(|ui| {
+                                    if action_button(ui, "블루투스 설정", false) {
+                                        open_bt = true;
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if action_button(ui, "닫기", false) {
+                                            close = true;
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                });
+            if let Some(en) = toggle_auto {
+                self.backend.set_stream_recovery_auto(en);
+                new_toast = Some(if en { "자동 복구 켜짐".into() } else { "자동 복구 꺼짐".into() });
+            }
+            if do_assoc {
+                self.backend.associate_stream_recovery();
+                new_toast = Some("안드로이드 연동 승인 창을 엽니다.".into());
+            }
+            if let Some(mac) = do_reconnect {
+                self.backend.reconnect_stream_bud(mac);
+                new_toast = Some("이어버드 재연결 요청됨".into());
+            }
+            if open_bt {
+                self.backend.open_bluetooth_settings();
+            }
+            if close || modal.should_close() {
+                self.show_stream_recovery = false;
+                self.confirm_reconnect_bud = None;
+            }
+        }
         if matches!(req_connect, Some((_, AudioRoute::Lc3)))
             && self.backend.xm4_needs_pairing() && !self.backend.notice_prefs().hide_xm4_le_switch {
             self.xm4_setup_device = req_connect.take().map(|(dev, _)| dev);
@@ -1375,7 +1592,20 @@ impl<B: SonyBackend> SonyLightApp<B> {
                     let standby = dev.connected || (self.backend.state().audio_only
                         && dev.name.eq_ignore_ascii_case(&self.backend.state().model_name));
                     let xm4 = normalize_sony_name(&dev.name).eq_ignore_ascii_case("WF-1000XM4");
-                    let buttons = 88.0;
+                    let on_lc3 = standby
+                        && self.backend.state().model_name.eq_ignore_ascii_case("WF-1000XM4")
+                        && self
+                            .backend
+                            .state()
+                            .audio_codec
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("LC3"));
+                    let show_lc3 = cfg!(target_os = "android")
+                        && xm4
+                        && !on_lc3
+                        && !self.backend.xm4_needs_pairing();
+                    let buttons = if show_lc3 { 150.0 } else { 88.0 };
                     let row_text_w = (ui.available_width() - buttons).max(94.0);
                     ui.horizontal(|ui| {
                         let dot_col = if standby {
@@ -1411,9 +1641,14 @@ impl<B: SonyBackend> SonyLightApp<B> {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let label = if standby { "제어하기" } else if xm4 { "일반 연결" } else { "연결" };
-                            if !self.backend.is_connecting() && action_button(ui, label, true) {
-                                let route = if xm4 && !standby { AudioRoute::Classic } else { AudioRoute::Auto };
-                                *req_connect = Some((dev.clone(), route));
+                            if !self.backend.is_connecting() {
+                                if action_button(ui, label, true) {
+                                    let route = if xm4 && !standby { AudioRoute::Classic } else { AudioRoute::Auto };
+                                    *req_connect = Some((dev.clone(), route));
+                                }
+                                if show_lc3 && panels::gold_button(ui, "LC3", 56.0) {
+                                    *req_connect = Some((dev.clone(), AudioRoute::Lc3));
+                                }
                             }
                         });
                     });
@@ -1877,7 +2112,7 @@ mod update_tests {
         assert!(labels.contains(&"LE 오디오로 연결"), "{labels:?}");
         assert!(labels.contains(&"2대 기기 동시 연결"), "{labels:?}");
         assert!(!labels.contains(&"멀티포인트를 사용하려면 LE 오디오를 꺼 주세요."));
-        assert!(labels.contains(&"LE 오디오가 활성화되어 있어 멀티포인트가 비활성화됩니다."), "{labels:?}");
+        assert!(!labels.contains(&"LE 오디오가 활성화되어 있어 멀티포인트가 비활성화됩니다."));
         assert!(labels.contains(&"연결된 기기"), "{labels:?}");
         assert!(!labels.contains(&"멀티포인트 미지원 기기"));
         assert!(!panels::xm4_le_active(&app.backend.state));
@@ -1904,7 +2139,7 @@ mod update_tests {
         assert!(labels.contains(&"일반 블루투스로 연결") && !labels.contains(&"현재 연결"), "{labels:?}");
         assert!(labels.contains(&"2대 기기 동시 연결"), "{labels:?}");
         assert!(!labels.contains(&"멀티포인트를 사용하려면 LE 오디오를 꺼 주세요."));
-        assert!(labels.contains(&"LE 오디오가 활성화되어 있어 멀티포인트가 비활성화됩니다."), "{labels:?}");
+        assert!(!labels.contains(&"LE 오디오가 활성화되어 있어 멀티포인트가 비활성화됩니다."));
         assert!(labels.contains(&"연결된 기기"), "{labels:?}");
         assert!(app.backend.actions.is_empty());
     }

@@ -302,12 +302,121 @@ mod jni_bridge {
         });
     }
 
-    pub fn open_stream_recovery() {
-        let _ = with_bridge(|env, cls| {
-            env.call_static_method(cls, "openStreamRecovery", "()V", &[])
-                .map(|_| ())
+    pub fn take_open_stream_recovery() -> bool {
+        with_bridge(|env, cls| {
+            env.call_static_method(cls, "takeOpenStreamRecovery", "()Z", &[])
+                .and_then(|v| v.z())
                 .map_err(|e| e.to_string())
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn get_xm4_le_profile() -> i32 {
+        with_bridge(|env, cls| {
+            env.call_static_method(cls, "getXm4LeProfile", "()I", &[])
+                .and_then(|v| v.i())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_or(0)
+    }
+
+    pub fn apply_xm4_le_profile(code: i32) -> String {
+        with_bridge(|env, cls| {
+            let v = env
+                .call_static_method(
+                    cls,
+                    "applyXm4LeProfile",
+                    "(I)Ljava/lang/String;",
+                    &[JValue::Int(code)],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            Ok(env
+                .get_string(&JString::from(v))
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default())
+        })
+        .unwrap_or_else(|e| format!("ERR:{e}"))
+    }
+
+    pub fn get_stream_recovery_state() -> sony_ui::StreamRecoveryState {
+        let raw = with_bridge(|env, cls| {
+            let v = env
+                .call_static_method(cls, "getStreamRecoveryState", "()Ljava/lang/String;", &[])
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            Ok(env
+                .get_string(&JString::from(v))
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default())
+        })
+        .unwrap_or_default();
+        let parts: Vec<&str> = raw.splitn(9, '|').collect();
+        if parts.len() < 9 {
+            return sony_ui::StreamRecoveryState::default();
+        }
+        sony_ui::StreamRecoveryState {
+            supported: parts[0] == "1",
+            has_diagnostics: parts[1] == "1",
+            pair_ready: parts[2] == "1",
+            left_associated: parts[3] == "1",
+            right_associated: parts[4] == "1",
+            left_mac: parts[5].to_string(),
+            right_mac: parts[6].to_string(),
+            auto_enabled: parts[7] == "1",
+            status: parts[8].to_string(),
+        }
+    }
+
+    pub fn set_stream_recovery_auto(enabled: bool) {
+        let _ = with_bridge(|env, cls| {
+            env.call_static_method(
+                cls,
+                "setStreamRecoveryAuto",
+                "(Z)Z",
+                &[JValue::Bool(u8::from(enabled))],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
         });
+    }
+
+    pub fn associate_stream_recovery() -> String {
+        with_bridge(|env, cls| {
+            let v = env
+                .call_static_method(cls, "associateStreamRecovery", "()Ljava/lang/String;", &[])
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            Ok(env
+                .get_string(&JString::from(v))
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default())
+        })
+        .unwrap_or_else(|e| format!("ERR:{e}"))
+    }
+
+    pub fn reconnect_stream_bud(mac: &str) -> String {
+        with_bridge(|env, cls| {
+            let jmac = env.new_string(mac).map_err(|e| e.to_string())?;
+            let v = env
+                .call_static_method(
+                    cls,
+                    "reconnectStreamBud",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&jmac)],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            Ok(env
+                .get_string(&JString::from(v))
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default())
+        })
+        .unwrap_or_else(|e| format!("ERR:{e}"))
     }
 
     pub fn report_bud_charging(charging: bool) {
@@ -1144,11 +1253,13 @@ enum WorkerCmd {
 struct Discovery {
     devices: Vec<BluetoothDeviceEntry>,
     audio: Option<Standby>,
+    xm4_pair_ready: bool,
 }
 
 pub struct AndroidBackend {
     setting_up_xm4: bool,
     show_pairing: bool,
+    xm4_pair_ready: bool,
     ctx: Option<egui::Context>,
     refresh_rx: Option<Receiver<Discovery>>,
     devices: Vec<BluetoothDeviceEntry>,
@@ -1158,6 +1269,9 @@ pub struct AndroidBackend {
     cmd_tx: Option<Sender<WorkerCmd>>,
     evt_rx: Option<sony_ui::DeviceReceiver>,
     notice_prefs: sony_ui::NoticePrefs,
+    xm4_le_profile: sony_ui::Xm4LeProfile,
+    toast_tx: Sender<String>,
+    toast_rx: mpsc::Receiver<String>,
 }
 
 impl AndroidBackend {
@@ -1167,14 +1281,24 @@ impl AndroidBackend {
             log::error!("Android JNI init failed: {e}");
             last_error = Some(e);
         }
-        let notice_prefs = if last_error.is_none() {
-            jni_bridge::get_notice_prefs()
+        let (notice_prefs, xm4_le_profile, xm4_pair_ready) = if last_error.is_none() {
+            (
+                jni_bridge::get_notice_prefs(),
+                sony_ui::Xm4LeProfile::from_code(jni_bridge::get_xm4_le_profile()),
+                jni_bridge::xm4_pair_registered(),
+            )
         } else {
-            sony_ui::NoticePrefs::default()
+            (
+                sony_ui::NoticePrefs::default(),
+                sony_ui::Xm4LeProfile::LowLatencyLeftFirst,
+                false,
+            )
         };
+        let (toast_tx, toast_rx) = mpsc::channel();
         Self {
             setting_up_xm4: false,
             show_pairing: false,
+            xm4_pair_ready,
             ctx: None,
             refresh_rx: None,
             devices: Vec::new(),
@@ -1184,13 +1308,16 @@ impl AndroidBackend {
             cmd_tx: None,
             evt_rx: None,
             notice_prefs,
+            xm4_le_profile,
+            toast_tx,
+            toast_rx,
         }
     }
 }
 
 impl SonyBackend for AndroidBackend {
     fn xm4_needs_pairing(&self) -> bool {
-        !jni_bridge::xm4_pair_registered()
+        !self.xm4_pair_ready
     }
 
     fn take_xm4_pairing_notice(&mut self) -> bool {
@@ -1200,8 +1327,77 @@ impl SonyBackend for AndroidBackend {
     fn open_bluetooth_settings(&self) {
         jni_bridge::open_bluetooth_settings();
     }
-    fn open_stream_recovery(&self) {
-        jni_bridge::open_stream_recovery();
+    fn xm4_le_profile(&self) -> Option<sony_ui::Xm4LeProfile> {
+        Some(self.xm4_le_profile)
+    }
+    fn set_xm4_le_profile(&mut self, profile: sony_ui::Xm4LeProfile) {
+        self.xm4_le_profile = profile;
+        let tx = self.toast_tx.clone();
+        let ctx = self.ctx.clone();
+        let code = profile.to_code();
+        thread::spawn(move || {
+            let res = jni_bridge::apply_xm4_le_profile(code);
+            let msg = res
+                .strip_prefix("OK:")
+                .or_else(|| res.strip_prefix("SAVED:"))
+                .or_else(|| res.strip_prefix("ERR:"))
+                .unwrap_or(&res)
+                .to_string();
+            if !msg.is_empty() {
+                let _ = tx.send(msg);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+    fn take_ui_toast(&mut self) -> Option<String> {
+        self.toast_rx.try_recv().ok()
+    }
+    fn stream_recovery_state(&self) -> Option<sony_ui::StreamRecoveryState> {
+        Some(jni_bridge::get_stream_recovery_state())
+    }
+    fn set_stream_recovery_auto(&mut self, enabled: bool) {
+        jni_bridge::set_stream_recovery_auto(enabled);
+    }
+    fn associate_stream_recovery(&mut self) {
+        let tx = self.toast_tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let res = jni_bridge::associate_stream_recovery();
+            let msg = res
+                .strip_prefix("OK:")
+                .or_else(|| res.strip_prefix("ERR:"))
+                .unwrap_or(&res)
+                .to_string();
+            if !msg.is_empty() {
+                let _ = tx.send(msg);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+    fn reconnect_stream_bud(&mut self, mac: String) {
+        let tx = self.toast_tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let res = jni_bridge::reconnect_stream_bud(&mac);
+            let msg = res
+                .strip_prefix("OK:")
+                .or_else(|| res.strip_prefix("ERR:"))
+                .unwrap_or(&res)
+                .to_string();
+            if !msg.is_empty() {
+                let _ = tx.send(msg);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+    fn take_open_stream_recovery(&mut self) -> bool {
+        jni_bridge::take_open_stream_recovery()
     }
 
     fn notice_prefs(&self) -> sony_ui::NoticePrefs {
@@ -1233,6 +1429,7 @@ impl SonyBackend for AndroidBackend {
                 let _ = tx.send(Discovery {
                     devices: jni_bridge::list_paired_devices(),
                     audio: jni_bridge::standby_audio(),
+                    xm4_pair_ready: jni_bridge::xm4_pair_registered(),
                 });
             });
         }
@@ -1706,6 +1903,7 @@ impl SonyBackend for AndroidBackend {
             match rx.try_recv() {
                 Ok(scan) => {
                     self.devices = scan.devices;
+                    self.xm4_pair_ready = scan.xm4_pair_ready;
                     if self.cmd_tx.is_none() && !self.connecting {
                         if let Some(audio) = scan.audio {
                             self.state = Arc::new(audio.state);

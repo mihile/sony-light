@@ -13,9 +13,13 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.RequiresApi
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.util.UUID
@@ -229,7 +233,98 @@ object BluetoothBridge {
     }
 
     @JvmStatic
-    fun openStreamRecovery() = MainActivity.showStreamSettings()
+    fun takeOpenStreamRecovery(): Boolean = MainActivity.takeOpenRecoveryRequest()
+
+    @JvmStatic
+    fun getStreamRecoveryState(): String =
+        if (Build.VERSION.SDK_INT >= 33) {
+            appContext?.let { RecoverySettings.stateString(it) } ?: "0|0|0|0|0|||0|대기 중"
+        } else {
+            "0|0|0|0|0|||0|Android 13 이상 지원"
+        }
+
+    @JvmStatic
+    fun setStreamRecoveryAuto(enabled: Boolean): Boolean =
+        Build.VERSION.SDK_INT >= 33 && (appContext?.let { RecoverySettings.setAutoEnabled(it, enabled) } == true)
+
+    @JvmStatic
+    fun associateStreamRecovery(): String {
+        if (Build.VERSION.SDK_INT < 33) return "ERR:Android 13 이상에서 지원합니다."
+        val out = java.util.concurrent.CompletableFuture<String>()
+        MainActivity.associateStreamRecovery { out.complete(it) }
+        return runCatching { out.get(90, TimeUnit.SECONDS) }.getOrElse { "ERR:연동 시간이 초과되었습니다." }
+    }
+
+    @JvmStatic
+    fun reconnectStreamBud(mac: String): String {
+        if (Build.VERSION.SDK_INT < 33) return "ERR:Android 13 이상에서 지원합니다."
+        val ctx = appContext ?: return "ERR:앱을 다시 열어 주세요."
+        val out = java.util.concurrent.CompletableFuture<String>()
+        RecoverySettings.manualReconnect(ctx, mac) { out.complete(it) }
+        return runCatching { out.get(15, TimeUnit.SECONDS) }.getOrElse { "ERR:재연결 요청 시간이 초과되었습니다." }
+    }
+
+    @JvmStatic
+    fun getXm4LeProfile(): Int {
+        val ctx = appContext ?: return 0
+        return Xm4LowLatency.profileCode(
+            Xm4LowLatency.isLowLatencyEnabled(ctx),
+            Xm4LowLatency.isLeftFirstEnabled(ctx)
+        )
+    }
+
+    @JvmStatic
+    @SuppressLint("MissingPermission")
+    fun applyXm4LeProfile(code: Int): String {
+        val ctx = appContext ?: return "ERR:앱을 다시 열어 주세요."
+        val (lowLatency, leftFirst) = Xm4LowLatency.decodeProfileCode(code)
+        val summary = Xm4LowLatency.presetSummary(lowLatency, leftFirst)
+        Xm4LowLatency.setLowLatencyEnabled(ctx, lowLatency)
+        Xm4LowLatency.setLeftFirstEnabled(ctx, leftFirst)
+        Xm4LowLatency.notifyPrefsChanged(ctx)
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (lowLatency && Xm4LowLatency.isXm4LeConnected(ctx)) {
+                Xm4LowLatency.armFromForeground(ctx, pendingConnect = true)
+            } else if (!lowLatency) {
+                Xm4LowLatency.release(ctx)
+            }
+        }
+        if (Build.VERSION.SDK_INT < 37 || !Xm4LowLatency.hasBtConnect(ctx)) {
+            return "SAVED:저장됨: $summary"
+        }
+        val bt = ctx.getSystemService(BluetoothManager::class.java)?.adapter
+            ?: return "SAVED:저장됨: $summary"
+        val resolved = resolvedXm4LeBuds(bt, ctx)
+        val buds = resolved.map { it.second }
+        if (buds.size < 2 || !Xm4LowLatency.isXm4LeConnected(ctx)) {
+            return "SAVED:저장됨: $summary (다음 연결 시 적용)"
+        }
+        val errRef = java.util.concurrent.CompletableFuture<String?>()
+        val ok = bt.getProfileProxy(ctx, object : BluetoothProfile.ServiceListener {
+            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                val le = proxy as? android.bluetooth.BluetoothLeAudio
+                Thread({
+                    try {
+                        val err = if (le != null) {
+                            reapplyXm4LeMode(ctx, le, leftFirst)
+                        } else {
+                            "LE 오디오 서비스를 열지 못했습니다."
+                        }
+                        errRef.complete(err)
+                    } finally {
+                        le?.let { runCatching { bt.closeProfileProxy(BluetoothProfile.LE_AUDIO, it) } }
+                    }
+                }, "SonyLight-XM4LeApply").start()
+            }
+
+            override fun onServiceDisconnected(profile: Int) {
+                errRef.complete("LE 오디오 서비스가 중단되었습니다.")
+            }
+        }, BluetoothProfile.LE_AUDIO)
+        if (!ok) return "SAVED:저장됨: $summary"
+        val err = runCatching { errRef.get(20, TimeUnit.SECONDS) }.getOrElse { "전환 확인 시간이 초과되었습니다." }
+        return if (err == null) "OK:적용됨: $summary" else "ERR:$err"
+    }
 
     @JvmStatic
     fun openBluetoothSettings() = MainActivity.showBluetoothSettings()
@@ -728,6 +823,325 @@ object BluetoothBridge {
         runCatching { held.first.abandonAudioFocusRequest(held.second) }
     }
 
+    internal enum class Xm4LeftPrimeAction { WAIT, PRIME_LEFT, DISCONNECT_R_ONCE }
+
+    internal fun decideXm4LeftPrimeAction(
+        lUp: Boolean,
+        rUp: Boolean,
+        routed: Boolean,
+        primedLeft: Boolean,
+        retriedLeftFirst: Boolean
+    ): Xm4LeftPrimeAction = when {
+        primedLeft -> Xm4LeftPrimeAction.WAIT
+        lUp && !rUp && routed -> Xm4LeftPrimeAction.PRIME_LEFT
+        rUp && !retriedLeftFirst -> Xm4LeftPrimeAction.DISCONNECT_R_ONCE
+        else -> Xm4LeftPrimeAction.WAIT
+    }
+
+    /**
+     * Reads who currently owns CIS ID 0 ("L", "R", or null) from dumpsys bluetooth_manager.
+     * Requires Manifest.permission.DUMP; drains the rest of the stream cleanly so dumpsys never blocks.
+     */
+    private fun readCis0Owner(
+        ctx: Context, budL: BluetoothDevice, budR: BluetoothDevice, requireStereo: Boolean = false
+    ): String? {
+        if (ctx.checkSelfPermission(android.Manifest.permission.DUMP) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return null
+        return runCatching {
+            val proc = ProcessBuilder("/system/bin/dumpsys", "-t", "3", "bluetooth_manager")
+                .redirectErrorStream(true).start()
+            try {
+                val owner = proc.inputStream.use { stream ->
+                    val parsed = StreamHealth.parseCis0Owner(
+                        stream.bufferedReader().lineSequence(),
+                        budL.address,
+                        budR.address,
+                        requireStereo
+                    )
+                    val buf = ByteArray(32768)
+                    while (stream.read(buf) >= 0) { /* discard */ }
+                    parsed
+                }
+                if (!proc.waitFor(1, TimeUnit.SECONDS) || proc.exitValue() != 0) null else owner
+            } finally {
+                proc.destroy()
+            }
+        }.getOrNull()
+    }
+
+    internal fun xm4PrimeSucceeded(
+        joined: Boolean, canVerify: Boolean, before: String?, after: String?
+    ): Boolean = joined && (!canVerify || (before == "L" && after == "L"))
+
+    /** Establish the requested L then R order at connection time. Order alone cannot predict distortion. */
+    @SuppressLint("MissingPermission")
+    private fun primeXm4LeftCis0(
+        ctx: Context,
+        budR: BluetoothDevice,
+        budL: BluetoothDevice,
+        isRConnected: () -> Boolean = { EarbudLinkReceiver.leConnected(budR) },
+        connectR: () -> Unit
+    ): Long {
+        val canVerifyCis0 = ctx.checkSelfPermission(android.Manifest.permission.DUMP) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        val sampleRate = 48_000
+        // Keep ~250 ms buffer so periodic dumpsys verification never causes an underrun.
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(48_000)
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }.getOrNull() ?: run {
+            runCatching { connectR() }
+            return 0L
+        }
+        return try {
+            // 1 LSB (-90 dBFS) is inaudible while guaranteeing AudioFlinger wakes the BLE output.
+            val chunk = ShortArray(960 * 2) { 1 } // 20 ms stereo at 48 kHz
+            track.play()
+            // Phase 1: wait by wall clock until Left ACTUALLY owns CIS ID 0 (verified via dumpsys
+            // when DUMP permission is granted, otherwise a safe 1.4 s wall-clock fallback).
+            val phase1StartMs = SystemClock.elapsedRealtime()
+            val phase1DeadlineMs = phase1StartMs + if (canVerifyCis0) 3_500L else 1_400L
+            var lastCisCheckMs = 0L
+            var cis0BeforeR: String? = null
+            while (SystemClock.elapsedRealtime() < phase1DeadlineMs) {
+                track.write(chunk, 0, chunk.size)
+                val now = SystemClock.elapsedRealtime()
+                if (canVerifyCis0 && now - phase1StartMs >= 250L && now - lastCisCheckMs >= 250L) {
+                    lastCisCheckMs = now
+                    cis0BeforeR = readCis0Owner(ctx, budL, budR)
+                    if (cis0BeforeR == "L") break
+                }
+            }
+            Log.i(TAG, "XM4 L-first phase1 done elapsed=${SystemClock.elapsedRealtime() - phase1StartMs}ms cis0=$cis0BeforeR")
+
+            // Phase 2: connect Right while still streaming so Right's ASE claims CIS ID 1.
+            var lastConnectMs = 0L
+            var rJoinedMs = 0L
+            val joinDeadlineMs = SystemClock.elapsedRealtime() + 6_500L
+            while (SystemClock.elapsedRealtime() < joinDeadlineMs) {
+                val now = SystemClock.elapsedRealtime()
+                if (isRConnected()) {
+                    if (rJoinedMs == 0L) rJoinedMs = now
+                    // Allow ~900 ms after profile connect for AssignCisIds + CodecConfigure on R.
+                    if (now - rJoinedMs >= 900L) break
+                } else {
+                    rJoinedMs = 0L
+                    if (now - lastConnectMs >= 2_500L) {
+                        lastConnectMs = now
+                        runCatching { connectR() }
+                    }
+                }
+                track.write(chunk, 0, chunk.size)
+            }
+            val settled = rJoinedMs != 0L && SystemClock.elapsedRealtime() - rJoinedMs >= 900L
+            val cis0AfterR = if (canVerifyCis0 && settled) {
+                readCis0Owner(ctx, budL, budR, requireStereo = true)
+            } else null
+            val joined = settled && isRConnected()
+            val ok = xm4PrimeSucceeded(joined, canVerifyCis0, cis0BeforeR, cis0AfterR)
+            Log.i(TAG, "XM4 L-first prime ok=$ok rJoined=$joined verify=$canVerifyCis0 cis0Before=$cis0BeforeR cis0After=$cis0AfterR")
+            if (ok) SystemClock.elapsedRealtime() else 0L
+        } catch (t: Throwable) {
+            Log.w(TAG, "XM4 L-first CIS 0/1 prime failed", t)
+            0L
+        } finally {
+            runCatching { track.stop() }
+            runCatching { track.release() }
+            runCatching { if (!isRConnected()) connectR() }
+        }
+    }
+
+    /**
+     * Used by :le_keep when the OS auto-connects WF-1000XM4 LE Audio (e.g., case open or
+     * PC -> phone handoff) so Left claims CIS ID 0 and Right joins as CIS ID 1 without
+     * needing the user to tap "LE 오디오로 연결" inside Sony Light.
+     */
+    @RequiresApi(37)
+    @SuppressLint("MissingPermission")
+    internal fun primeXm4AutoConnect(ctx: Context, leProxy: android.bluetooth.BluetoothLeAudio): Boolean {
+        if (Build.VERSION.SDK_INT < 37 || !Xm4LowLatency.hasBtConnect(ctx)) return false
+        val bt = ctx.getSystemService(BluetoothManager::class.java)?.adapter ?: return false
+        val resolved = resolvedXm4LeBuds(bt, ctx)
+        val budL = resolved.firstOrNull { it.first == "L" }?.second ?: return false
+        val budR = resolved.firstOrNull { it.first == "R" }?.second ?: return false
+        val buds = listOf(budL, budR)
+        val manager = ctx.getSystemService(android.companion.CompanionDeviceManager::class.java) ?: return false
+        val linked = manager.myAssociations.mapNotNull { it.deviceMacAddress?.toString()?.uppercase() }.toSet()
+        if (budL.address.uppercase() !in linked || budR.address.uppercase() !in linked) return false
+        val classicUp = bt.bondedDevices.orEmpty().any {
+            normalizeSonyName(resolvedDeviceName(it, ctx)).equals("WF-1000XM4", true) &&
+                !Xm4LowLatency.isXm4LeName(resolvedDeviceName(it, ctx)) &&
+                isDeviceConnected(it)
+        }
+        val lUpNow = leProxy.getConnectionState(budL) == BluetoothProfile.STATE_CONNECTED
+        val rUpNow = leProxy.getConnectionState(budR) == BluetoothProfile.STATE_CONNECTED
+        if (!Xm4LowLatency.shouldAutoPrimeXm4Left(
+                sdkInt = Build.VERSION.SDK_INT,
+                autoPrimeEnabled = true,
+                primedThisSession = false,
+                lConnected = lUpNow,
+                rConnected = rUpNow,
+                routed = Xm4Live.routed(ctx, buds),
+                classicConnected = classicUp
+            )
+        ) return false
+
+        fun invokeBud(dev: BluetoothDevice, cmd: String) {
+            val res = BluetoothDevice::class.java.getMethod(cmd).invoke(dev)
+            Log.i(TAG, "XM4 auto-prime $cmd result=$res")
+        }
+
+        val heldFocus = holdTransientAudioFocus(ctx)
+        var primeDoneMs = 0L
+        try {
+            Log.i(TAG, "XM4 auto-prime starting: disconnecting R once so L claims CIS 0")
+            runCatching { invokeBud(budR, "disconnect") }
+            val waitDeadline = SystemClock.elapsedRealtime() + 5_000L
+            var readyForPrime = false
+            while (SystemClock.elapsedRealtime() < waitDeadline) {
+                val lUp = leProxy.getConnectionState(budL) == BluetoothProfile.STATE_CONNECTED
+                val rUp = leProxy.getConnectionState(budR) == BluetoothProfile.STATE_CONNECTED
+                if (!lUp) {
+                    Log.i(TAG, "XM4 auto-prime aborted: L disconnected")
+                    return false
+                }
+                if (!rUp && Xm4Live.routed(ctx, buds)) {
+                    readyForPrime = true
+                    break
+                }
+                runCatching { Thread.sleep(100) }
+            }
+            if (!readyForPrime) {
+                Log.w(TAG, "XM4 auto-prime timed out waiting for R disconnect")
+                if (leProxy.getConnectionState(budR) != BluetoothProfile.STATE_CONNECTED) {
+                    runCatching { invokeBud(budR, "connect") }
+                }
+                return false
+            }
+            primeDoneMs = primeXm4LeftCis0(
+                ctx = ctx,
+                budR = budR,
+                budL = budL,
+                isRConnected = { leProxy.getConnectionState(budR) == BluetoothProfile.STATE_CONNECTED },
+                connectR = { invokeBud(budR, "connect") }
+            )
+            if (primeDoneMs > 0L) {
+                val settleMs = 2_500L - (SystemClock.elapsedRealtime() - primeDoneMs)
+                if (settleMs > 0L) runCatching { Thread.sleep(settleMs) }
+            }
+            return primeDoneMs > 0L && buds.all {
+                leProxy.getConnectionState(it) == BluetoothProfile.STATE_CONNECTED
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "XM4 auto-prime failed", t)
+            if (leProxy.getConnectionState(budL) == BluetoothProfile.STATE_CONNECTED &&
+                leProxy.getConnectionState(budR) != BluetoothProfile.STATE_CONNECTED
+            ) {
+                runCatching { invokeBud(budR, "connect") }
+            }
+            return false
+        } finally {
+            releaseTransientAudioFocus(heldFocus)
+        }
+    }
+
+    /**
+     * Re-opens the WF-1000XM4 LE Audio link immediately so a changed low-latency
+     * (GAME/BN=1 vs MEDIA/BN=2) or L->R vs OS-default order setting takes effect.
+     * Returns null on success or a Korean error message.
+     */
+    @RequiresApi(37)
+    @SuppressLint("MissingPermission")
+    internal fun reapplyXm4LeMode(
+        ctx: Context,
+        leProxy: android.bluetooth.BluetoothLeAudio,
+        leftFirst: Boolean
+    ): String? {
+        if (Build.VERSION.SDK_INT < 37 || !Xm4LowLatency.hasBtConnect(ctx)) {
+            return "블루투스 권한을 확인하세요."
+        }
+        val bt = ctx.getSystemService(BluetoothManager::class.java)?.adapter
+            ?: return "블루투스를 켜 주세요."
+        val resolved = resolvedXm4LeBuds(bt, ctx)
+        val budL = resolved.firstOrNull { it.first == "L" }?.second
+            ?: return "WF-1000XM4(LE Audio)_L을 먼저 등록하세요."
+        val budR = resolved.firstOrNull { it.first == "R" }?.second
+            ?: return "WF-1000XM4(LE Audio)_R을 먼저 등록하세요."
+        val manager = ctx.getSystemService(android.companion.CompanionDeviceManager::class.java)
+            ?: return "기기 연동 정보를 확인할 수 없습니다."
+        val linked = manager.myAssociations.mapNotNull { it.deviceMacAddress?.toString()?.uppercase() }.toSet()
+        if (budL.address.uppercase() !in linked || budR.address.uppercase() !in linked) {
+            return "LE 오디오로 연결 버튼을 한 번 눌러 양쪽 기기 연동을 먼저 승인해 주세요."
+        }
+        if (leftFirst) {
+            val lUp = leProxy.getConnectionState(budL) == BluetoothProfile.STATE_CONNECTED
+            val rUp = leProxy.getConnectionState(budR) == BluetoothProfile.STATE_CONNECTED
+            if (!lUp || !rUp) {
+                return "양쪽 이어버드가 연결된 상태에서 다시 시도해 주세요."
+            }
+            return if (primeXm4AutoConnect(ctx, leProxy)) null
+            else "L→R 재정렬을 완료하지 못했습니다. 다시 시도해 주세요."
+        }
+        fun invokeBud(dev: BluetoothDevice, cmd: String) {
+            val res = BluetoothDevice::class.java.getMethod(cmd).invoke(dev)
+            Log.i(TAG, "XM4 reapply(os-order) $cmd result=$res")
+        }
+        val heldFocus = holdTransientAudioFocus(ctx)
+        return try {
+            runCatching { invokeBud(budR, "disconnect") }
+            runCatching { invokeBud(budL, "disconnect") }
+            val downDeadline = SystemClock.elapsedRealtime() + 4_500L
+            while (SystemClock.elapsedRealtime() < downDeadline) {
+                val lDown = leProxy.getConnectionState(budL) == BluetoothProfile.STATE_DISCONNECTED
+                val rDown = leProxy.getConnectionState(budR) == BluetoothProfile.STATE_DISCONNECTED
+                if (lDown && rDown) break
+                runCatching { Thread.sleep(150) }
+            }
+            runCatching { Thread.sleep(500) }
+            // Reconnect in OS-default R-then-L order without L-first silent priming.
+            runCatching { invokeBud(budR, "connect") }
+            runCatching { Thread.sleep(350) }
+            runCatching { invokeBud(budL, "connect") }
+            val upDeadline = SystemClock.elapsedRealtime() + 8_000L
+            while (SystemClock.elapsedRealtime() < upDeadline) {
+                val lUp = leProxy.getConnectionState(budL) == BluetoothProfile.STATE_CONNECTED
+                val rUp = leProxy.getConnectionState(budR) == BluetoothProfile.STATE_CONNECTED
+                if (lUp && rUp) return null
+                runCatching { Thread.sleep(200) }
+            }
+            "양쪽 이어버드 재연결을 확인하지 못했습니다."
+        } finally {
+            if (leProxy.getConnectionState(budR) != BluetoothProfile.STATE_CONNECTED) {
+                runCatching { invokeBud(budR, "connect") }
+            }
+            if (leProxy.getConnectionState(budL) != BluetoothProfile.STATE_CONNECTED) {
+                runCatching { invokeBud(budL, "connect") }
+            }
+            releaseTransientAudioFocus(heldFocus)
+        }
+    }
+
     @JvmStatic
     @SuppressLint("MissingPermission")
     fun selectXm4Route(mac: String, le: Boolean, prepare: Boolean): String {
@@ -760,6 +1174,7 @@ object BluetoothBridge {
                 Log.i(TAG, "XM4 route le=$le $command result=$result")
             }
             if (prepare) {
+                Xm4AutoReconnect.setClassicPreferred(ctx, !le)
                 if (le && ready()) return ""
                 val known = linked()
                 val missing = (listOf(classic) + if (le) buds else liveBuds()).filterNot {
@@ -799,30 +1214,76 @@ object BluetoothBridge {
                 return "MODE"
             }
             if (ready()) return ""
-            if (le) Xm4LowLatency.armFromForeground(ctx, pendingConnect = true)
+            val lowLatency = Xm4LowLatency.isLowLatencyEnabled(ctx)
+            val leftFirst = Xm4LowLatency.isLeftFirstEnabled(ctx)
+            if (le && lowLatency) Xm4LowLatency.armFromForeground(ctx, pendingConnect = true)
             else Xm4LowLatency.release(ctx)
+            Xm4AutoReconnect.setClassicPreferred(ctx, !le)
             val heldFocus = if (le) holdTransientAudioFocus(ctx) else null
             try {
+                val budL = resolvedBuds.firstOrNull { it.first == "L" }?.second
+                val budR = resolvedBuds.firstOrNull { it.first == "R" }?.second
+                val connectOrder = if (le && leftFirst) listOfNotNull(budL, budR) else buds
                 var stable = 0
                 var lastRequest = ""
-                repeat(80) { tick ->
+                var lastRequestMs = 0L
+                var primedLeft = false
+                var primeDoneMs = 0L
+                var retriedLeftFirst = false
+                val deadlineMs = SystemClock.elapsedRealtime() + 24_000L
+                while (SystemClock.elapsedRealtime() < deadlineMs) {
+                    val now = SystemClock.elapsedRealtime()
+                    val classicActive = classicUp() || isDeviceConnected(classic)
                     val next = if (le) {
-                        if (classicUp() || isDeviceConnected(classic)) "dropClassic" else "joinLe"
+                        if (classicActive) "dropClassic" else "joinLe"
                     } else if (liveBuds().isNotEmpty()) "dropLe" else "joinClassic"
-                    if (next != lastRequest || tick % 16 == 0) {
+
+                    if (le && leftFirst && !classicActive && !primedLeft && budL != null && budR != null) {
+                        val lUp = EarbudLinkReceiver.leConnected(budL)
+                        val rUp = EarbudLinkReceiver.leConnected(budR)
+                        when (decideXm4LeftPrimeAction(lUp, rUp, Xm4Live.routed(ctx, buds), primedLeft, retriedLeftFirst)) {
+                            Xm4LeftPrimeAction.PRIME_LEFT -> {
+                                primedLeft = true
+                                primeDoneMs = primeXm4LeftCis0(ctx, budR, budL) { request(budR, "connect") }
+                                lastRequestMs = SystemClock.elapsedRealtime()
+                                continue
+                            }
+                            Xm4LeftPrimeAction.DISCONNECT_R_ONCE -> {
+                                retriedLeftFirst = true
+                                Log.i(TAG, "XM4 R connected before L prime (lUp=$lUp); disconnecting R once so L claims CIS 0")
+                                request(budR, "disconnect")
+                                lastRequestMs = now
+                                Thread.sleep(250)
+                                continue
+                            }
+                            Xm4LeftPrimeAction.WAIT -> {}
+                        }
+                    }
+
+                    if (next != lastRequest || now - lastRequestMs >= 4000L) {
                         lastRequest = next
+                        lastRequestMs = now
                         if (le) {
-                            if (classicUp() || isDeviceConnected(classic)) request(classic, "disconnect")
-                            else buds.firstOrNull { !EarbudLinkReceiver.leConnected(it) }?.let { request(it, "connect") }
+                            if (classicActive) request(classic, "disconnect")
+                            else {
+                                val target = if (leftFirst && !primedLeft && budL != null && !EarbudLinkReceiver.leConnected(budL)) {
+                                    budL
+                                } else {
+                                    connectOrder.firstOrNull { !EarbudLinkReceiver.leConnected(it) }
+                                }
+                                target?.let { request(it, "connect") }
+                            }
                         } else {
                             val remaining = liveBuds()
                             if (remaining.isNotEmpty()) remaining.forEach { request(it, "disconnect") }
                             else if (!classicUp() && leDown()) request(classic, "connect")
                         }
                     }
-                    Thread.sleep(250)
+                    val fastPoll = le && leftFirst && !classicActive && !primedLeft && budL != null && budR != null
+                    Thread.sleep(if (fastPoll) 60L else 250L)
                     stable = if (ready()) stable + 1 else 0
-                    if (stable >= 5) return ""
+                    val primeSettled = primeDoneMs == 0L || SystemClock.elapsedRealtime() - primeDoneMs >= 2500L
+                    if (stable >= 5 && primeSettled) return ""
                 }
                 if (le) Xm4LowLatency.release(ctx)
                 return if (le) "LE 오디오 연결을 확인하지 못했습니다. LE 오디오 설정과 양쪽 등록을 확인하세요."

@@ -1,76 +1,69 @@
 package com.sonylight.app
 
-import android.app.AlertDialog
 import android.companion.AssociationInfo
 import android.companion.AssociationRequest
 import android.companion.BluetoothDeviceFilter
 import android.companion.CompanionDeviceManager
-import android.content.Intent
+import android.content.Context
 import android.content.IntentSender
-import android.provider.Settings
 import android.util.Log
-import android.widget.Toast
-import android.widget.TextView
 import androidx.annotation.RequiresApi
 
+/**
+ * Headless helper for stream recovery state/actions and Android's mandatory
+ * CompanionDeviceManager consent flow. All menus and confirmations render in
+ * Sony Light's own in-app UI (no native AlertDialogs or Toasts).
+ */
 @RequiresApi(33)
 internal class RecoverySettings(private val host: MainActivity) {
-    private fun message(text: String) {
-        host.runOnUiThread { Toast.makeText(host, text, Toast.LENGTH_LONG).show() }
-    }
+    companion object {
+        fun stateString(context: Context): String {
+            val recovery = EarbudLinkReceiver.streams()
+                ?: return "0|0|0|0|0|||0|블루투스 권한 필요"
+            val supported = if (recovery.supported()) 1 else 0
+            val diag = if (recovery.hasDiagnostics()) 1 else 0
+            val pair = recovery.snapshot
+            val pairReady = if (pair != null) 1 else 0
+            val leftAssoc = if (pair != null && recovery.associated(pair.left)) 1 else 0
+            val rightAssoc = if (pair != null && recovery.associated(pair.right)) 1 else 0
+            val leftMac = pair?.left.orEmpty()
+            val rightMac = pair?.right.orEmpty()
+            val auto = if (recovery.enabled) 1 else 0
+            val status = recovery.status.replace("|", " ").replace("\n", " ").trim()
+            return "$supported|$diag|$pairReady|$leftAssoc|$rightAssoc|$leftMac|$rightMac|$auto|$status"
+        }
 
-    fun show() {
-        if (host.isFinishing || host.isDestroyed) return
-        val recovery = EarbudLinkReceiver.streams() ?: return message("블루투스 권한을 확인하세요.")
-        val pair = recovery.snapshot
-        val choices = mutableListOf<Pair<String, () -> Unit>>()
-        val description = when {
-            !recovery.hasDiagnostics() -> "진단 권한이 없어 기본 연결 복구만 동작합니다."
-            !recovery.supported() -> "자동·수동 재연결은 Android 17 이상에서 지원합니다."
-            pair == null -> "양쪽 이어버드를 연결하고 오디오를 재생하면 상태를 확인할 수 있습니다."
-            else -> {
-                val ears = listOf("왼쪽" to pair.left, "오른쪽" to pair.right)
-                val needed = ears.filterNot { recovery.associated(it.second) }
-                if (needed.isNotEmpty()) {
-                    choices.add("기기 연동 승인하기 (${2-needed.size}/2)" to { associate(needed) })
-                }
-                choices.add((if (recovery.enabled) "자동 복구 끄기" else "자동 복구 켜기") to {
-                    recovery.enabled = !recovery.enabled
-                    message(if (recovery.enabled) "자동 복구 켜짐" else "자동 복구 꺼짐")
-                })
-                for ((side, address) in ears - needed.toSet()) {
-                    choices.add("$side 재연결" to {
-                        AlertDialog.Builder(host).setTitle("$side 이어버드 재연결")
-                            .setMessage("양쪽 재생이 잠시 끊길 수 있습니다. 통화·충전 중에는 실행하지 않습니다.")
-                            .setNegativeButton("취소", null)
-                            .setPositiveButton("재연결") { _, _ ->
-                                recovery.manual(address) { ok ->
-                                    message(if (ok) "재연결을 요청했습니다." else "연결 상태와 기기 연동 권한을 확인하세요.")
-                                }
-                            }.show()
-                    })
-                }
-                if (needed.isEmpty()) "양쪽 연동 완료 · 자동 복구 " + if (recovery.enabled) "켜짐" else "꺼짐"
-                else "자동 재연결을 위해 이어버드별로 안드로이드 연동을 승인해 주세요."
+        fun setAutoEnabled(context: Context, enabled: Boolean): Boolean {
+            val recovery = EarbudLinkReceiver.streams() ?: return false
+            recovery.enabled = enabled
+            return true
+        }
+
+        fun manualReconnect(context: Context, mac: String, done: (String) -> Unit) {
+            val recovery = EarbudLinkReceiver.streams()
+                ?: return done("ERR:블루투스 권한을 확인하세요.")
+            recovery.manual(mac) { ok ->
+                done(if (ok) "OK:재연결을 요청했습니다." else "ERR:연결 상태와 기기 연동을 확인하세요.")
             }
         }
-        choices.add("블루투스 설정 열기" to { host.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) })
-        val pad = (22 * host.resources.displayMetrics.density).toInt()
-        val title = TextView(host).apply {
-            setPadding(pad, pad, pad, pad / 2)
-            textSize = 16f
-            text = "연결 오류 복구\n\n${recovery.status}\n$description"
-        }
-        AlertDialog.Builder(host)
-            .setCustomTitle(title)
-            .setItems(choices.map { it.first }.toTypedArray()) { _, i ->
-                choices[i].second()
-            }.setNegativeButton("닫기", null).show()
+    }
+
+    fun associateMissing(done: (String) -> Unit) {
+        val recovery = EarbudLinkReceiver.streams()
+            ?: return done("ERR:블루투스 권한을 확인하세요.")
+        val pair = recovery.snapshot
+            ?: return done("ERR:양쪽 이어버드를 연결하고 재생한 뒤 시도하세요.")
+        val needed = listOf("왼쪽" to pair.left, "오른쪽" to pair.right)
+            .filterNot { recovery.associated(it.second) }
+        if (needed.isEmpty()) return done("OK:양쪽 기기 연동이 완료되어 있습니다.")
+        associate(needed, { err ->
+            done(if (err == null) "OK:기기 연동이 완료되었습니다." else "ERR:$err")
+        })
     }
 
     fun associate(
         remaining: List<Pair<String, String>>,
-        done: (String?) -> Unit = { error -> if (error == null) show() else message(error) },
+        done: (String?) -> Unit = {},
         cancelled: () -> Boolean = { false }
     ) {
         if (host.isFinishing || host.isDestroyed || cancelled()) return done("연동이 중단되었습니다.")

@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Minimal NativeActivity host for the Rust `sony_android` library.
@@ -15,6 +16,9 @@ import java.lang.ref.WeakReference
 class MainActivity : NativeActivity() {
     companion object {
         @Volatile private var current = WeakReference<MainActivity>(null)
+        private val openRecoveryRequested = AtomicBoolean(false)
+
+        fun takeOpenRecoveryRequest(): Boolean = openRecoveryRequested.getAndSet(false)
 
         // Only called by the route worker. Android owns the consent UI.
         @androidx.annotation.RequiresApi(33)
@@ -45,14 +49,17 @@ class MainActivity : NativeActivity() {
             }
         }
 
-        fun showStreamSettings() {
-            val host = current.get() ?: return
+        fun associateStreamRecovery(done: (String) -> Unit) {
+            val host = current.get() ?: return done("ERR:앱을 다시 열어 주세요.")
             host.runOnUiThread {
-                if (host.isFinishing || host.isDestroyed || !host.hasWindowFocus()) return@runOnUiThread
+                if (host.isFinishing || host.isDestroyed) {
+                    done("ERR:앱을 다시 열어 주세요.")
+                    return@runOnUiThread
+                }
                 if (Build.VERSION.SDK_INT >= 33) {
-                    RecoverySettings(host).show()
+                    RecoverySettings(host).associateMissing(done)
                 } else {
-                    Toast.makeText(host, "연결 오류 복구는 Android 13 이상에서 지원합니다.", Toast.LENGTH_SHORT).show()
+                    done("ERR:Android 13 이상에서 지원합니다.")
                 }
             }
         }
@@ -63,11 +70,12 @@ class MainActivity : NativeActivity() {
         super.onCreate(savedInstanceState)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(
-                    arrayOf(Manifest.permission.BLUETOOTH_CONNECT),
-                    1001
-                )
+            val missing = arrayOf(
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_SCAN
+            ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            if (missing.isNotEmpty()) {
+                requestPermissions(missing.toTypedArray(), 1001)
             }
         }
     }
@@ -78,9 +86,10 @@ class MainActivity : NativeActivity() {
         BluetoothBridge.setAppForeground(true)
         EarbudLinkReceiver.startIfPermitted(applicationContext)
         Xm4LowLatency.syncFromForeground(this)
+        Xm4AutoReconnect.syncWatcher(applicationContext)
         if (intent.getBooleanExtra("show_stream_settings", false)) {
             intent.removeExtra("show_stream_settings")
-            window.decorView.postDelayed({ showStreamSettings() }, 2500)
+            openRecoveryRequested.set(true)
         }
     }
 

@@ -135,18 +135,204 @@ fn load_korean_system_font() -> Option<Vec<u8>> {
 }
 
 /// Clean flat Sony Sound Connect matte card (no glowing colored borders).
+const LOCKED_SHAKE_SECS: f64 = 0.34;
+const LOCKED_HINT_SECS: f64 = 2.4;
+
+#[derive(Clone)]
+struct LockedCardScope {
+    salt: &'static str,
+    msg: &'static str,
+    next_idx: usize,
+}
+
+/// Pure animation curve for a locked card tap:
+/// returns `(horizontal_offset_px, hint_alpha, border_glow_t, keep_repainting)`.
+pub fn locked_card_feedback(now: f64, started_at: Option<f64>) -> (f32, f32, f32, bool) {
+    let Some(t0) = started_at else {
+        return (0.0, 0.0, 0.0, false);
+    };
+    let elapsed = now - t0;
+    if !(0.0..LOCKED_HINT_SECS).contains(&elapsed) {
+        return (0.0, 0.0, 0.0, false);
+    }
+    let dx = if elapsed < LOCKED_SHAKE_SECS {
+        let p = (elapsed / LOCKED_SHAKE_SECS) as f32;
+        let decay = (1.0 - p).powi(2);
+        (p * std::f32::consts::TAU * 3.5).sin() * 6.0 * decay
+    } else {
+        0.0
+    };
+    let hint_alpha = if elapsed < 0.12 {
+        (elapsed / 0.12) as f32
+    } else if elapsed > LOCKED_HINT_SECS - 0.55 {
+        ((LOCKED_HINT_SECS - elapsed) / 0.55).clamp(0.0, 1.0) as f32
+    } else {
+        1.0
+    };
+    let border_t = if elapsed < 0.10 {
+        (elapsed / 0.10) as f32
+    } else {
+        ((LOCKED_HINT_SECS - elapsed) / (LOCKED_HINT_SECS - 0.10)).clamp(0.0, 1.0) as f32
+    };
+    (dx, hint_alpha, border_t, true)
+}
+
+/// Scopes per-card lock interaction inside `body`. Only the tapped card shakes,
+/// pulses a subtle bronze border, and reveals an inline fading hint.
+pub fn locked_cards_scope(
+    ui: &mut egui::Ui,
+    salt: &'static str,
+    locked: bool,
+    msg: &'static str,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    if !locked {
+        body(ui);
+        return;
+    }
+    let scope_id = egui::Id::new("sony_locked_card_scope");
+    let prev: Option<LockedCardScope> = ui.ctx().data(|d| d.get_temp(scope_id));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            scope_id,
+            LockedCardScope {
+                salt,
+                msg,
+                next_idx: 0,
+            },
+        );
+    });
+    body(ui);
+    ui.ctx().data_mut(|d| match prev {
+        Some(p) => d.insert_temp(scope_id, p),
+        None => d.remove::<LockedCardScope>(scope_id),
+    });
+}
+
 pub fn card<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let scope_id = egui::Id::new("sony_locked_card_scope");
+    let lock_info = ui.ctx().data_mut(|d| {
+        let mut scope = d.get_temp::<LockedCardScope>(scope_id)?;
+        let idx = scope.next_idx;
+        scope.next_idx += 1;
+        let salt = scope.salt;
+        let msg = scope.msg;
+        d.insert_temp(scope_id, scope);
+        Some((salt, idx, msg))
+    });
+
     let inner_w = (ui.available_width() - 32.0).max(120.0);
-    egui::Frame::NONE
-        .fill(SURFACE_CARD)
-        .stroke(Stroke::new(1.0, DIVIDER))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(16, 14))
-        .show(ui, |ui| {
-            ui.set_width(inner_w);
-            add_contents(ui)
-        })
-        .inner
+    let Some((salt, idx, msg)) = lock_info else {
+        return egui::Frame::NONE
+            .fill(SURFACE_CARD)
+            .stroke(Stroke::new(1.0, DIVIDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                add_contents(ui)
+            })
+            .inner;
+    };
+
+    let now = ui.input(|i| i.time);
+    let shake_id = ui.make_persistent_id(("locked_card_shake", salt, idx));
+    let tap_id = ui.make_persistent_id(("locked_card_tap", salt, idx));
+    let started_at: Option<f64> = ui.ctx().data(|d| d.get_temp(shake_id));
+    let (dx, hint_alpha, border_t, animating) = locked_card_feedback(now, started_at);
+    if animating {
+        ui.ctx().request_repaint();
+    }
+
+    let stroke_color = lerp_color(DIVIDER, SONY_BRONZE, border_t * 0.78);
+    let base_rect = ui.available_rect_before_wrap();
+    let shifted_rect = base_rect.translate(Vec2::new(dx, 0.0));
+    let frame_resp = ui.scope_builder(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
+        egui::Frame::NONE
+            .fill(SURFACE_CARD)
+            .stroke(Stroke::new(1.0, stroke_color))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(16, 14))
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.add_enabled_ui(false, |ui| {
+                    ui.multiply_opacity(0.62);
+                    add_contents(ui)
+                })
+                .inner
+            })
+            .inner
+    });
+
+    let unshifted_rect = frame_resp.response.rect.translate(Vec2::new(-dx, 0.0));
+    let card_rect = ui.allocate_rect(unshifted_rect, Sense::hover()).rect;
+    let hit_rect = ui.clip_rect().intersect(card_rect);
+
+    if hint_alpha > 0.01 {
+        let overlay = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new(("locked_card_overlay", salt, idx)),
+            ))
+            .with_clip_rect(ui.clip_rect());
+        let visual_rect = card_rect.translate(Vec2::new(dx, 0.0));
+        let scrim_a = (118.0 * hint_alpha) as u8;
+        overlay.rect_filled(
+            visual_rect,
+            CornerRadius::same(12),
+            Color32::from_rgba_unmultiplied(12, 12, 14, scrim_a),
+        );
+        let font = egui::FontId::proportional(12.0);
+        let text_col = SONY_BRONZE.linear_multiply(hint_alpha);
+        let galley = overlay.layout_no_wrap(msg.to_string(), font, text_col);
+        let pad = Vec2::new(14.0, 7.0);
+        let pill_size = (galley.size() + pad * 2.0)
+            .min(Vec2::new((visual_rect.width() - 24.0).max(80.0), visual_rect.height()));
+        let pill_rect = egui::Rect::from_center_size(visual_rect.center(), pill_size);
+        let bg_a = (242.0 * hint_alpha) as u8;
+        overlay.rect_filled(
+            pill_rect,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(20, 20, 24, bg_a),
+        );
+        overlay.rect_stroke(
+            pill_rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, SONY_BRONZE.linear_multiply(hint_alpha * 0.72)),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = pill_rect.center() - galley.size() * 0.5;
+        overlay.galley(text_pos, galley, text_col);
+    }
+
+    let mut pressed_here: bool = ui.ctx().data(|d| d.get_temp(tap_id)).unwrap_or(false);
+    let (pressed, released, moved, pos) = ui.input(|i| {
+        let p = &i.pointer;
+        let drag_dist = p
+            .press_origin()
+            .zip(p.interact_pos())
+            .map(|(a, b)| a.distance(b))
+            .unwrap_or(0.0);
+        (
+            p.primary_pressed(),
+            p.primary_released(),
+            drag_dist > 12.0,
+            p.interact_pos(),
+        )
+    });
+    if pressed {
+        pressed_here = pos.is_some_and(|p| hit_rect.contains(p));
+        ui.ctx().data_mut(|d| d.insert_temp(tap_id, pressed_here));
+    }
+    if released {
+        if pressed_here && !moved && pos.is_some_and(|p| hit_rect.contains(p)) {
+            ui.ctx().data_mut(|d| d.insert_temp(shake_id, now));
+            ui.ctx().request_repaint();
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(tap_id, false));
+    }
+    frame_resp.inner
 }
 
 /// Crisp 1px horizontal divider inside cards (Sony's signature clean row separation).
