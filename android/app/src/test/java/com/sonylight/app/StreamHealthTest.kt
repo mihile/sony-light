@@ -174,4 +174,21 @@ class StreamHealthTest {
         assertEquals("L", owner(leftOnly, both = false))
         assertNull(owner(leftOnly))
     }
+
+    @Test fun parsePairSidesResolvesWhenOneBudStuckInGettingReady() {
+        val stuckDump = """
+            == Active Groups:
+            ■ Group (gID): 7, Enabled, Active (confirmed)
+              Current state: STREAMING (0x04), target state: STREAMING (0x04), cig state: CREATED (0x02)
+              Num of devices: 2 (1 connected)
+              ● Device [xx:xx:xx:xx:aa:02]: CONNECTED (0x01), Encrypted, conn_id: 565, acl_handle: 15, mtu: 512
+                Audio Locations: Sink= right, Source= right
+              ● Device [xx:xx:xx:xx:aa:01]: CONNECTED_AUTOCONNECT_GETTING_READY (0x80), Encrypted, conn_id: 309, acl_handle: 14, mtu: 512
+                Audio Locations: Sink= left, Source= left
+              ● PACS [xx:xx:xx:xx:aa:02]:
+        """.lineSequence()
+        val halfPair = listOf(right, left.copy(connected = false))
+        assertEquals(left.address to right.address, StreamHealth.parsePairSides(stuckDump, halfPair))
+        assertNull(StreamHealth.parse(stuckDump, halfPair))
+    }
 }

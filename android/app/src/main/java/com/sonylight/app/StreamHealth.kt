@@ -15,9 +15,42 @@ internal data class StreamHealth(
 
     companion object {
         private val device = Regex("""Device \[([^\]]+)]\s*:\s*CONNECTED\b""")
+        private val anyDevice = Regex("""Device \[([^\]]+)]\s*:""")
         private val cisEntry = Regex("""^cis id:\s*([01])\b.*?\baddr:\s*([^\s,]+)""", RegexOption.IGNORE_CASE)
         private val count = Regex("""== ASEs \((\d+)\):""")
         private val row = Regex("""^\d+\s+(true|false)\s+(sink|source)\s+(\d+)\s*/\s*\d+\s+\d+\s+\d+\s+\d+\s+(\w+)\s+\(0x\w+\)\s+(\w+)\s+\(0x\w+\)\s+(\w+)\s+\(0x\w+\)$""")
+
+        /**
+         * Resolves (leftMac, rightMac) for a 2-bud LE Audio group even when one bud is
+         * disconnected or stuck in CONNECTED_AUTOCONNECT_GETTING_READY, so manual recovery
+         * buttons stay available precisely when a bud fails to connect.
+         */
+        fun parsePairSides(lines: Sequence<String>, pair: List<Bud>): Pair<String, String>? {
+            if (pair.size != 2 || pair[0].group < 0 || pair.any { it.group != pair[0].group }) return null
+            val groupPrefix = "Group (gID): ${pair[0].group},"
+            val section = lines.dropWhile { !it.contains("== Active Groups:") }
+                .map { it.trim() }.filter { it.isNotEmpty() }.take(1200)
+                .dropWhile { !it.contains(groupPrefix) }.drop(1)
+                .takeWhile { !it.contains("Group (gID)") && !it.contains("PACS [") }.toList()
+            var current: String? = null
+            var left: String? = null
+            var right: String? = null
+            for (line in section) {
+                if (line.contains("Device [")) {
+                    val masked = anyDevice.find(line)?.groupValues?.get(1)
+                    current = if (masked != null && masked.length == 17) {
+                        pair.singleOrNull { it.address.endsWith(masked.takeLast(5), true) }?.address
+                    } else null
+                } else if (current != null && line.startsWith("Audio Locations: Sink=")) {
+                    when (line.substringAfter('=').substringBefore(',').trim().lowercase()) {
+                        "left" -> left = current
+                        "right" -> right = current
+                    }
+                    current = null
+                }
+            }
+            return if (left != null && right != null && !left.equals(right, true)) left to right else null
+        }
 
         /** Read the current group's CIS table only. A reserved second CIS need not be streaming yet. */
         fun parseCis0Owner(

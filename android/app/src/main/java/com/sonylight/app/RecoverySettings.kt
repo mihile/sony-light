@@ -22,12 +22,12 @@ internal class RecoverySettings(private val host: MainActivity) {
                 ?: return "0|0|0|0|0|||0|블루투스 권한 필요"
             val supported = if (recovery.supported()) 1 else 0
             val diag = if (recovery.hasDiagnostics()) 1 else 0
-            val pair = recovery.snapshot
+            val pair = recovery.pairAddresses()
             val pairReady = if (pair != null) 1 else 0
-            val leftAssoc = if (pair != null && recovery.associated(pair.left)) 1 else 0
-            val rightAssoc = if (pair != null && recovery.associated(pair.right)) 1 else 0
-            val leftMac = pair?.left.orEmpty()
-            val rightMac = pair?.right.orEmpty()
+            val leftAssoc = if (pair != null && recovery.associated(pair.first)) 1 else 0
+            val rightAssoc = if (pair != null && recovery.associated(pair.second)) 1 else 0
+            val leftMac = pair?.first.orEmpty()
+            val rightMac = pair?.second.orEmpty()
             val auto = if (recovery.enabled) 1 else 0
             val status = recovery.status.replace("|", " ").replace("\n", " ").trim()
             return "$supported|$diag|$pairReady|$leftAssoc|$rightAssoc|$leftMac|$rightMac|$auto|$status"
@@ -51,9 +51,9 @@ internal class RecoverySettings(private val host: MainActivity) {
     fun associateMissing(done: (String) -> Unit) {
         val recovery = EarbudLinkReceiver.streams()
             ?: return done("ERR:블루투스 권한을 확인하세요.")
-        val pair = recovery.snapshot
+        val pair = recovery.pairAddresses()
             ?: return done("ERR:양쪽 이어버드를 연결하고 재생한 뒤 시도하세요.")
-        val needed = listOf("왼쪽" to pair.left, "오른쪽" to pair.right)
+        val needed = listOf("왼쪽" to pair.first, "오른쪽" to pair.second)
             .filterNot { recovery.associated(it.second) }
         if (needed.isEmpty()) return done("OK:양쪽 기기 연동이 완료되어 있습니다.")
         associate(needed, { err ->
