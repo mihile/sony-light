@@ -47,6 +47,14 @@
         <!-- Wakes only on bonded WF-1000XM4 CAS (0x1853) General Announcement (0x00). -->
         <receiver android:name=".Xm4AutoReconnectReceiver" android:exported="false" />
 
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:multiprocess="false"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

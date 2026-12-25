@@ -1,0 +1,586 @@
+package com.sonylight.app
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothLeAudio
+import android.bluetooth.BluetoothLeAudioCodecConfig
+import android.bluetooth.BluetoothLeAudioCodecStatus
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.AttributionSource
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.IBinder
+import android.os.IInterface
+import android.os.SystemClock
+import android.util.Log
+import androidx.annotation.RequiresApi
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuBinderWrapper
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Optional Shizuku integration for applying WF-1000XM4's distortion-free
+ * 48 kHz / 7.5 ms / 90 B (192 kbps stereo) LC3 codec preference via
+ * IBluetoothLeAudio.setCodecConfigPreference (which requires BLUETOOTH_PRIVILEGED).
+ */
+internal object ShizukuCodec {
+    private const val TAG = "SonyLightShizuku"
+    private const val SHIZUKU_PKG = "moe.shizuku.privileged.api"
+    private const val PREFS_NAME = "sony_light_prefs"
+    private const val KEY_SHIZUKU_ENABLED = "shizuku_enabled"
+    private const val KEY_XM4_75MS_ENABLED = "xm4_le_75ms_enabled"
+    private const val REQUEST_CODE_PERMISSION = 4705
+
+    internal data class Snapshot(
+        val supported: Boolean = false,
+        val userEnabled: Boolean = false,
+        val installed: Boolean = false,
+        val binderAlive: Boolean = false,
+        val permissionGranted: Boolean = false,
+        val xm4Codec75ms: Boolean = false,
+        val xm4Live75ms: Boolean = false
+    ) {
+        val isReady: Boolean
+            get() = supported && userEnabled && binderAlive && permissionGranted
+
+        fun canSwitchToHighReliability(resetCodec: () -> Boolean): Boolean {
+            if (!xm4Codec75ms && !xm4Live75ms) return true
+            return isReady && resetCodec()
+        }
+
+        fun encode(): String = listOf(
+            supported,
+            userEnabled,
+            installed,
+            binderAlive,
+            permissionGranted,
+            xm4Codec75ms,
+            xm4Live75ms
+        ).joinToString("|") { if (it) "1" else "0" }
+    }
+
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SonyShizuku").apply { isDaemon = true }
+    }
+    private val listenersRegistered = AtomicBoolean(false)
+    private val bypassApplied = AtomicBoolean(false)
+    @Volatile private var appCtx: Context? = null
+    @Volatile private var live75msCached: Boolean = false
+    @Volatile private var onChangedCallback: (() -> Unit)? = null
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        Log.i(TAG, "Shizuku binder received")
+        val ctx = appCtx
+        if (ctx != null) refreshLiveCodecAsync(ctx)
+        notifyChanged()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        Log.i(TAG, "Shizuku binder dead")
+        live75msCached = false
+        notifyChanged()
+    }
+
+    private val permissionResultListener =
+        Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            if (requestCode != REQUEST_CODE_PERMISSION) return@OnRequestPermissionResultListener
+            val granted = grantResult == PackageManager.PERMISSION_GRANTED
+            Log.i(TAG, "Shizuku permission result: granted=$granted")
+            val ctx = appCtx
+            if (granted && ctx != null) {
+                refreshLiveCodecAsync(ctx, applySavedIfNeeded = true)
+            }
+            notifyChanged()
+        }
+
+    fun init(context: Context, onChanged: () -> Unit = {}) {
+        appCtx = context.applicationContext
+        onChangedCallback = onChanged
+        if (Build.VERSION.SDK_INT < 33) return
+        if (listenersRegistered.compareAndSet(false, true)) {
+            runCatching {
+                Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+                Shizuku.addBinderDeadListener(binderDeadListener)
+                Shizuku.addRequestPermissionResultListener(permissionResultListener)
+            }.onFailure {
+                Log.w(TAG, "Failed to register Shizuku listeners: ${it.message}")
+            }
+        }
+        refreshLiveCodecAsync(context.applicationContext)
+    }
+
+    private fun notifyChanged() {
+        onChangedCallback?.invoke()
+    }
+
+    internal fun isSupportedSdk(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt >= 33
+
+    fun isUserEnabled(context: Context): Boolean = runCatching {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SHIZUKU_ENABLED, false)
+    }.getOrDefault(false)
+
+    private fun saveUserEnabled(context: Context, enabled: Boolean) {
+        runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_SHIZUKU_ENABLED, enabled)
+                .commit()
+        }
+    }
+
+    fun is75msPreferred(context: Context): Boolean = runCatching {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_XM4_75MS_ENABLED, false)
+    }.getOrDefault(false)
+
+    internal fun save75msPreferred(context: Context, enabled: Boolean) {
+        runCatching {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_XM4_75MS_ENABLED, enabled)
+                .commit()
+        }
+    }
+
+    private fun isShizukuInstalled(context: Context): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= 33) {
+            context.packageManager.getPackageInfo(
+                SHIZUKU_PKG,
+                PackageManager.PackageInfoFlags.of(0)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(SHIZUKU_PKG, 0)
+        }
+        true
+    }.getOrDefault(false)
+
+    private fun queryBinderAndPermission(): Pair<Boolean, Boolean> {
+        val alive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+        if (!alive) return false to false
+        if (runCatching { Shizuku.isPreV11() }.getOrDefault(true)) return true to false
+        val granted = runCatching {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        return true to granted
+    }
+
+    fun snapshot(context: Context): Snapshot {
+        if (!isSupportedSdk()) return Snapshot(supported = false)
+        val userEnabled = isUserEnabled(context)
+        val (alive, granted) = queryBinderAndPermission()
+        val installed = alive || isShizukuInstalled(context)
+        val live75 = userEnabled && alive && granted && live75msCached
+        val pref75 = is75msPreferred(context) || live75
+        return Snapshot(
+            supported = true,
+            userEnabled = userEnabled,
+            installed = installed,
+            binderAlive = alive,
+            permissionGranted = granted,
+            xm4Codec75ms = pref75,
+            xm4Live75ms = live75
+        )
+    }
+
+    fun stateString(context: Context): String = snapshot(context).encode()
+
+    fun setUserEnabled(context: Context, enabled: Boolean): String {
+        val app = context.applicationContext
+        saveUserEnabled(app, enabled)
+        if (!enabled) {
+            live75msCached = false
+            notifyChanged()
+            return "OK:Shizuku 연동을 껐습니다."
+        }
+        val (alive, granted) = queryBinderAndPermission()
+        if (!alive) {
+            notifyChanged()
+            return if (isShizukuInstalled(app)) {
+                "ERR:Shizuku 서비스가 실행 중이지 않습니다. Shizuku 앱에서 시작해 주세요."
+            } else {
+                "ERR:Shizuku 앱이 설치되어 있지 않습니다."
+            }
+        }
+        if (!granted) {
+            val requested = requestPermissionInternal()
+            notifyChanged()
+            return if (requested) "OK:Shizuku 권한 승인 창을 요청했습니다."
+            else "ERR:Shizuku 앱에서 직접 Sony Light 권한을 허용해 주세요."
+        }
+        refreshLiveCodecAsync(app, applySavedIfNeeded = true)
+        notifyChanged()
+        return "OK:Shizuku 연동이 활성화되었습니다."
+    }
+
+    fun requestPermission(context: Context): String {
+        val app = context.applicationContext
+        if (!isUserEnabled(app)) return "ERR:설정에서 Shizuku 사용을 먼저 켜 주세요."
+        val (alive, granted) = queryBinderAndPermission()
+        if (!alive) {
+            return if (isShizukuInstalled(app)) {
+                "ERR:Shizuku 서비스가 실행 중이지 않습니다."
+            } else {
+                "ERR:Shizuku 앱이 설치되어 있지 않습니다."
+            }
+        }
+        if (granted) {
+            refreshLiveCodecAsync(app, applySavedIfNeeded = true)
+            notifyChanged()
+            return "OK:이미 Shizuku 권한이 승인되어 있습니다."
+        }
+        return if (requestPermissionInternal()) {
+            "OK:Shizuku 권한 승인 창을 열었습니다."
+        } else {
+            "ERR:Shizuku 앱에서 직접 Sony Light 권한을 허용해 주세요."
+        }
+    }
+
+    private fun requestPermissionInternal(): Boolean = runCatching {
+        if (Shizuku.shouldShowRequestPermissionRationale()) {
+            // User previously selected "Deny & don't ask again" in Shizuku.
+            false
+        } else {
+            Shizuku.requestPermission(REQUEST_CODE_PERMISSION)
+            true
+        }
+    }.getOrDefault(false)
+
+    internal fun is48k75msOutput(
+        sampleRate: Int,
+        frameDuration: Int,
+        octetsPerFrame: Int
+    ): Boolean = sampleRate == BluetoothLeAudioCodecConfig.SAMPLE_RATE_48000 &&
+        frameDuration == BluetoothLeAudioCodecConfig.FRAME_DURATION_7500 &&
+        (octetsPerFrame == 0 || octetsPerFrame == 90)
+
+    internal fun attributionPackageForUid(uid: Int): String =
+        if (uid == 0) "root" else "com.android.shell"
+
+    private fun ensureHiddenApiExemptions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && bypassApplied.compareAndSet(false, true)) {
+            runCatching {
+                HiddenApiBypass.addHiddenApiExemptions("Landroid/bluetooth/")
+            }.onFailure {
+                Log.w(TAG, "HiddenApiBypass failed: ${it.message}")
+            }
+        }
+    }
+
+    @RequiresApi(33)
+    private fun buildCodecConfig(
+        codecType: Int,
+        priority: Int,
+        sampleRate: Int,
+        bitsPerSample: Int,
+        channelCount: Int,
+        frameDuration: Int,
+        octetsPerFrame: Int
+    ): BluetoothLeAudioCodecConfig {
+        val builder = BluetoothLeAudioCodecConfig.Builder()
+            .setCodecType(codecType)
+            .setCodecPriority(priority)
+            .setSampleRate(sampleRate)
+            .setBitsPerSample(bitsPerSample)
+            .setChannelCount(channelCount)
+            .setFrameDuration(frameDuration)
+        if (octetsPerFrame > 0) {
+            builder.setOctetsPerFrame(octetsPerFrame)
+        }
+        return builder.build()
+    }
+
+    @RequiresApi(33)
+    @SuppressLint("MissingPermission")
+    private fun <T> withPrivilegedLeAudio(
+        context: Context,
+        block: (
+            leProxy: BluetoothLeAudio,
+            privilegedService: Any,
+            attr: AttributionSource,
+            buds: List<BluetoothDevice>,
+            groupId: Int
+        ) -> T
+    ): Result<T> = runCatching {
+        check(snapshot(context).isReady) { "Shizuku 연동 상태를 확인해 주세요." }
+        ensureHiddenApiExemptions()
+        val bm = context.getSystemService(BluetoothManager::class.java)
+            ?: error("블루투스 서비스를 찾을 수 없습니다.")
+        val adapter = bm.adapter ?: error("블루투스를 켜 주세요.")
+        if (!adapter.isEnabled) error("블루투스를 켜 주세요.")
+
+        val latch = CountDownLatch(1)
+        val proxyRef = AtomicReference<BluetoothLeAudio?>()
+        val opened = adapter.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
+            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                proxyRef.set(proxy as? BluetoothLeAudio)
+                latch.countDown()
+            }
+            override fun onServiceDisconnected(profile: Int) {}
+        }, BluetoothProfile.LE_AUDIO)
+        if (!opened || !latch.await(4, TimeUnit.SECONDS)) {
+            error("LE 오디오 서비스 연결 시간이 초과되었습니다.")
+        }
+        val leProxy = proxyRef.get() ?: error("LE 오디오 프록시를 열지 못했습니다.")
+        try {
+            // The user can disable integration while waiting for the profile proxy.
+            check(isUserEnabled(context)) { "Shizuku 사용이 꺼져 있습니다." }
+            val getService = BluetoothLeAudio::class.java.getDeclaredMethod("getService").apply {
+                isAccessible = true
+            }
+            val rawService = getService.invoke(leProxy) as? IInterface
+                ?: error("IBluetoothLeAudio 바인더를 가져오지 못했습니다.")
+            val wrappedBinder: IBinder = ShizukuBinderWrapper(rawService.asBinder())
+            val stubCls = Class.forName("android.bluetooth.IBluetoothLeAudio\$Stub")
+            val privilegedService = stubCls.getMethod("asInterface", IBinder::class.java)
+                .invoke(null, wrappedBinder)
+                ?: error("Shizuku 바인더 래핑에 실패했습니다.")
+
+            val uid = Shizuku.getUid()
+            val attr = AttributionSource.Builder(uid)
+                .setPackageName(attributionPackageForUid(uid))
+                .build()
+
+            val buds = Xm4LowLatency.bondedXm4LeBuds(context)
+            val getGroupId = privilegedService.javaClass.getMethod(
+                "getGroupId",
+                BluetoothDevice::class.java,
+                AttributionSource::class.java
+            )
+            var groupId = -1
+            for (bud in buds) {
+                val g = (getGroupId.invoke(privilegedService, bud, attr) as? Int) ?: -1
+                if (g >= 0) {
+                    groupId = g
+                    break
+                }
+            }
+            block(leProxy, privilegedService, attr, buds, groupId)
+        } finally {
+            runCatching { adapter.closeProfileProxy(BluetoothProfile.LE_AUDIO, leProxy) }
+        }
+    }
+
+    @RequiresApi(33)
+    private fun readCodecStatus(
+        privilegedService: Any,
+        groupId: Int,
+        attr: AttributionSource
+    ): BluetoothLeAudioCodecStatus? {
+        if (groupId < 0) return null
+        val m = privilegedService.javaClass.getMethod(
+            "getCodecStatus",
+            Int::class.javaPrimitiveType,
+            AttributionSource::class.java
+        )
+        return m.invoke(privilegedService, groupId, attr) as? BluetoothLeAudioCodecStatus
+    }
+
+    @RequiresApi(33)
+    private fun writeCodecPreference(
+        privilegedService: Any,
+        groupId: Int,
+        inCfg: BluetoothLeAudioCodecConfig,
+        outCfg: BluetoothLeAudioCodecConfig,
+        attr: AttributionSource
+    ) {
+        val m = privilegedService.javaClass.getMethod(
+            "setCodecConfigPreference",
+            Int::class.javaPrimitiveType,
+            BluetoothLeAudioCodecConfig::class.java,
+            BluetoothLeAudioCodecConfig::class.java,
+            AttributionSource::class.java
+        )
+        m.invoke(privilegedService, groupId, inCfg, outCfg, attr)
+    }
+
+    fun refreshLiveCodecAsync(context: Context, applySavedIfNeeded: Boolean = false) {
+        if (Build.VERSION.SDK_INT < 33 || !isUserEnabled(context)) return
+        val app = context.applicationContext
+        worker.execute { refreshLiveCodec(app, applySavedIfNeeded) }
+    }
+
+    // Serialize foreground / reconnect refreshes with manual writes. A stale refresh
+    // must never reapply 7.5 ms while high reliability is being selected.
+    @RequiresApi(33)
+    @Synchronized
+    private fun refreshLiveCodec(app: Context, applySavedIfNeeded: Boolean) {
+        if (!snapshot(app).isReady) {
+            if (live75msCached) {
+                live75msCached = false
+                notifyChanged()
+            }
+            return
+        }
+        withPrivilegedLeAudio(app) { _, svc, attr, buds, groupId ->
+            if (buds.isEmpty() || groupId < 0) {
+                live75msCached = false
+                return@withPrivilegedLeAudio
+            }
+            val st = readCodecStatus(svc, groupId, attr)
+            val out = st?.outputCodecConfig
+            val isLive75 = out != null && is48k75msOutput(
+                out.sampleRate,
+                out.frameDuration,
+                out.octetsPerFrame
+            )
+            if (!isUserEnabled(app)) return@withPrivilegedLeAudio
+            live75msCached = isLive75
+            if (isLive75 && !is75msPreferred(app)) {
+                // Adopt already-active 48kHz/7.5ms/90B setting into app preference.
+                save75msPreferred(app, true)
+            } else if (!isLive75 && applySavedIfNeeded && isUserEnabled(app) &&
+                is75msPreferred(app) && Xm4LowLatency.isXm4LeConnected(app) &&
+                Xm4LowLatency.isLowLatencyEnabled(app)
+            ) {
+                applyInternal(app, svc, attr, groupId, enable75ms = true)
+            }
+        }.onFailure {
+            Log.w(TAG, "refreshLiveCodecAsync failed: ${it.message}")
+        }
+        notifyChanged()
+    }
+
+    @RequiresApi(33)
+    private fun applyInternal(
+        app: Context,
+        svc: Any,
+        attr: AttributionSource,
+        groupId: Int,
+        enable75ms: Boolean
+    ): Boolean {
+        val st = readCodecStatus(svc, groupId, attr)
+        val inCur = st?.inputCodecConfig
+        val inCfg: BluetoothLeAudioCodecConfig
+        val outCfg: BluetoothLeAudioCodecConfig
+        if (enable75ms) {
+            inCfg = if (inCur != null && inCur.codecType == BluetoothLeAudioCodecConfig.SOURCE_CODEC_TYPE_LC3) {
+                inCur
+            } else {
+                buildCodecConfig(
+                    BluetoothLeAudioCodecConfig.SOURCE_CODEC_TYPE_LC3,
+                    BluetoothLeAudioCodecConfig.CODEC_PRIORITY_HIGHEST,
+                    BluetoothLeAudioCodecConfig.SAMPLE_RATE_16000,
+                    BluetoothLeAudioCodecConfig.BITS_PER_SAMPLE_16,
+                    BluetoothLeAudioCodecConfig.CHANNEL_COUNT_1,
+                    BluetoothLeAudioCodecConfig.FRAME_DURATION_7500,
+                    0
+                )
+            }
+            outCfg = buildCodecConfig(
+                BluetoothLeAudioCodecConfig.SOURCE_CODEC_TYPE_LC3,
+                BluetoothLeAudioCodecConfig.CODEC_PRIORITY_HIGHEST,
+                BluetoothLeAudioCodecConfig.SAMPLE_RATE_48000,
+                BluetoothLeAudioCodecConfig.BITS_PER_SAMPLE_16,
+                BluetoothLeAudioCodecConfig.CHANNEL_COUNT_1,
+                BluetoothLeAudioCodecConfig.FRAME_DURATION_7500,
+                90
+            )
+        } else {
+            inCfg = buildCodecConfig(
+                BluetoothLeAudioCodecConfig.SOURCE_CODEC_TYPE_LC3,
+                BluetoothLeAudioCodecConfig.CODEC_PRIORITY_DISABLED,
+                0, 0, 0, 0, 0
+            )
+            outCfg = buildCodecConfig(
+                BluetoothLeAudioCodecConfig.SOURCE_CODEC_TYPE_LC3,
+                BluetoothLeAudioCodecConfig.CODEC_PRIORITY_DISABLED,
+                0, 0, 0, 0, 0
+            )
+        }
+        check(snapshot(app).isReady) { "Shizuku 연동 상태를 확인해 주세요." }
+        writeCodecPreference(svc, groupId, inCfg, outCfg, attr)
+        if (Xm4LowLatency.isXm4LeConnected(app)) {
+            SystemClock.sleep(900)
+            check(snapshot(app).isReady) { "Shizuku 연동 상태를 확인해 주세요." }
+            val after = readCodecStatus(svc, groupId, attr)?.outputCodecConfig
+            live75msCached = after != null && is48k75msOutput(
+                after.sampleRate,
+                after.frameDuration,
+                after.octetsPerFrame
+            )
+            return if (enable75ms) live75msCached
+            else after?.frameDuration == BluetoothLeAudioCodecConfig.FRAME_DURATION_10000
+        }
+        live75msCached = false
+        return true
+    }
+
+    /**
+     * Synchronous worker entrypoint (called from Rust background thread) to
+     * apply or reset the WF-1000XM4 48 kHz / 7.5 ms / 90 B LC3 codec preference.
+     */
+    @Synchronized
+    fun applyXm4Codec75ms(context: Context, enable75ms: Boolean): String {
+        if (Build.VERSION.SDK_INT < 33) return "ERR:Android 13 이상에서 지원합니다."
+        val app = context.applicationContext
+        if (!isUserEnabled(app)) {
+            return "ERR:상단 설정에서 'Shizuku 사용'을 먼저 켜 주세요."
+        }
+        val (alive, granted) = queryBinderAndPermission()
+        if (!alive) return "ERR:Shizuku 서비스가 연결되어 있지 않습니다."
+        if (!granted) {
+            requestPermissionInternal()
+            return "ERR:Shizuku 권한을 먼저 승인해 주세요."
+        }
+
+        // 48kHz / 7.5ms / 90B MUST run with Low-Latency (:le_keep GAME BN=1);
+        // High_Reliability (84.57ms / BN>=2) causes severe distortion in both ears.
+        if (enable75ms && !Xm4LowLatency.isLowLatencyEnabled(app)) {
+            Xm4LowLatency.setLowLatencyEnabled(app, true)
+            Xm4LowLatency.notifyPrefsChanged(app)
+            if (Xm4LowLatency.isXm4LeConnected(app)) {
+                Xm4LowLatency.armFromForeground(app, pendingConnect = true)
+                SystemClock.sleep(350)
+            }
+        }
+
+        val res = withPrivilegedLeAudio(app) { _, svc, attr, buds, groupId ->
+            if (buds.isEmpty() || groupId < 0) {
+                return@withPrivilegedLeAudio if (enable75ms) {
+                    save75msPreferred(app, true)
+                    "OK:저장됨 · WF-1000XM4 LE 연결 시 7.5ms(192kbps)가 적용됩니다."
+                } else {
+                    "ERR:WF-1000XM4 LE 연결 후 7.5ms를 해제해 주세요."
+                }
+            }
+            val ok = applyInternal(app, svc, attr, groupId, enable75ms)
+            if (!enable75ms && !ok) {
+                return@withPrivilegedLeAudio "ERR:기본 코덱(10ms) 복원을 확인하지 못했습니다."
+            }
+            save75msPreferred(app, enable75ms)
+            if (enable75ms) {
+                if (ok || !Xm4LowLatency.isXm4LeConnected(app)) {
+                    "OK:7.5ms 왜곡 방지 코덱 적용됨 (48kHz · 192kbps)"
+                } else {
+                    "OK:7.5ms 코덱 선호 설정됨 · 재연결 시 반영됩니다."
+                }
+            } else {
+                "OK:기본 코덱(10ms)으로 복원되었습니다."
+            }
+        }
+        notifyChanged()
+        return res.getOrElse { e ->
+            Log.w(TAG, "applyXm4Codec75ms($enable75ms) failed", e)
+            "ERR:코덱 설정 실패: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    // Keep low latency and the saved preference until the reset succeeds.
+    @Synchronized
+    fun prepareHighReliability(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < 33) return true
+        val app = context.applicationContext
+        return snapshot(app).canSwitchToHighReliability {
+            applyXm4Codec75ms(app, enable75ms = false).startsWith("OK:")
+        }
+    }
+}

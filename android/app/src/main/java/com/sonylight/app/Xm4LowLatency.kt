@@ -311,6 +311,7 @@ internal object Xm4LowLatency {
     fun onXm4AclConnected(context: Context) {
         if (!hasBtConnect(context)) return
         val appCtx = context.applicationContext
+        ShizukuCodec.refreshLiveCodecAsync(appCtx, applySavedIfNeeded = true)
         if (!isLowLatencyEnabled(appCtx)) {
             Log.i(TAG, "XM4 LE ACL connected -> low-latency disabled by user preference")
             return

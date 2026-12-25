@@ -228,9 +228,26 @@ object BluetoothBridge {
     fun init(context: Context) {
         appContext = context.applicationContext
         runCatching { adapter()?.getProfileProxy(context.applicationContext, a2dpListener, BluetoothProfile.A2DP) }
+        ShizukuCodec.init(context.applicationContext) { wakeReader() }
         // Migrate the previous dual-link experiment. The phone address is no longer needed.
         context.deleteFile("xm4_local_bt")
     }
+
+    @JvmStatic
+    fun getShizukuState(): String =
+        appContext?.let { ShizukuCodec.stateString(it) } ?: "0|0|0|0|0|0|0"
+
+    @JvmStatic
+    fun setShizukuEnabled(enabled: Boolean): String =
+        appContext?.let { ShizukuCodec.setUserEnabled(it, enabled) } ?: "ERR:앱을 다시 열어 주세요."
+
+    @JvmStatic
+    fun requestShizukuPermission(): String =
+        appContext?.let { ShizukuCodec.requestPermission(it) } ?: "ERR:앱을 다시 열어 주세요."
+
+    @JvmStatic
+    fun applyXm4Codec75ms(enabled: Boolean): String =
+        appContext?.let { ShizukuCodec.applyXm4Codec75ms(it, enabled) } ?: "ERR:앱을 다시 열어 주세요."
 
     @JvmStatic
     fun takeOpenStreamRecovery(): Boolean = MainActivity.takeOpenRecoveryRequest()
@@ -279,6 +296,9 @@ object BluetoothBridge {
         val ctx = appContext ?: return "ERR:앱을 다시 열어 주세요."
         val (lowLatency, leftFirst) = Xm4LowLatency.decodeProfileCode(code)
         val summary = Xm4LowLatency.presetSummary(lowLatency, leftFirst)
+        if (!lowLatency && !ShizukuCodec.prepareHighReliability(ctx)) {
+            return "ERR:Shizuku 연동 후 7.5ms를 해제해야 고신뢰도로 전환할 수 있습니다."
+        }
         Xm4LowLatency.setLowLatencyEnabled(ctx, lowLatency)
         Xm4LowLatency.setLeftFirstEnabled(ctx, leftFirst)
         Xm4LowLatency.notifyPrefsChanged(ctx)
@@ -322,7 +342,7 @@ object BluetoothBridge {
             }
         }, BluetoothProfile.LE_AUDIO)
         if (!ok) return "SAVED:저장됨: $summary"
-        val err = runCatching { errRef.get(20, TimeUnit.SECONDS) }.getOrElse { "전환 확인 시간이 초과되었습니다." }
+        val err = runCatching { errRef.get(25, TimeUnit.SECONDS) }.getOrElse { "전환 확인 시간이 초과되었습니다." }
         return if (err == null) "OK:적용됨: $summary" else "ERR:$err"
     }
 
@@ -938,15 +958,29 @@ object BluetoothBridge {
             // Phase 2: connect Right while still streaming so Right's ASE claims CIS ID 1.
             var lastConnectMs = 0L
             var rJoinedMs = 0L
-            val joinDeadlineMs = SystemClock.elapsedRealtime() + 6_500L
+            var lastVerifyMs = 0L
+            var cis0AfterR: String? = null
+            var joinDeadlineMs = SystemClock.elapsedRealtime() + 6_500L
             while (SystemClock.elapsedRealtime() < joinDeadlineMs) {
                 val now = SystemClock.elapsedRealtime()
                 if (isRConnected()) {
-                    if (rJoinedMs == 0L) rJoinedMs = now
-                    // Allow ~900 ms after profile connect for AssignCisIds + CodecConfigure on R.
-                    if (now - rJoinedMs >= 900L) break
+                    if (rJoinedMs == 0L) {
+                        rJoinedMs = now
+                        // Give stereo CIG setup (ConfigCodec/QoS/Enable/CreateCIS) up to 3.5 s to settle.
+                        joinDeadlineMs = maxOf(joinDeadlineMs, rJoinedMs + 3_500L)
+                    }
+                    val sinceJoin = now - rJoinedMs
+                    if (!canVerifyCis0) {
+                        if (sinceJoin >= 900L) break
+                    } else if (sinceJoin >= 600L && now - lastVerifyMs >= 300L) {
+                        lastVerifyMs = now
+                        cis0AfterR = readCis0Owner(ctx, budL, budR, requireStereo = true)
+                        if (cis0AfterR == "L") break
+                        if (sinceJoin >= 3_500L) break
+                    }
                 } else {
                     rJoinedMs = 0L
+                    cis0AfterR = null
                     if (now - lastConnectMs >= 2_500L) {
                         lastConnectMs = now
                         runCatching { connectR() }
@@ -954,10 +988,12 @@ object BluetoothBridge {
                 }
                 track.write(chunk, 0, chunk.size)
             }
-            val settled = rJoinedMs != 0L && SystemClock.elapsedRealtime() - rJoinedMs >= 900L
-            val cis0AfterR = if (canVerifyCis0 && settled) {
-                readCis0Owner(ctx, budL, budR, requireStereo = true)
-            } else null
+            val settled = rJoinedMs != 0L && (
+                cis0AfterR == "L" || SystemClock.elapsedRealtime() - rJoinedMs >= 900L
+            )
+            if (canVerifyCis0 && settled && cis0AfterR == null) {
+                cis0AfterR = readCis0Owner(ctx, budL, budR, requireStereo = true)
+            }
             val joined = settled && isRConnected()
             val ok = xm4PrimeSucceeded(joined, canVerifyCis0, cis0BeforeR, cis0AfterR)
             Log.i(TAG, "XM4 L-first prime ok=$ok rJoined=$joined verify=$canVerifyCis0 cis0Before=$cis0BeforeR cis0After=$cis0AfterR")
@@ -1094,21 +1130,14 @@ object BluetoothBridge {
         if (budL.address.uppercase() !in linked || budR.address.uppercase() !in linked) {
             return "LE 오디오로 연결 버튼을 한 번 눌러 양쪽 기기 연동을 먼저 승인해 주세요."
         }
-        if (leftFirst) {
-            val lUp = leProxy.getConnectionState(budL) == BluetoothProfile.STATE_CONNECTED
-            val rUp = leProxy.getConnectionState(budR) == BluetoothProfile.STATE_CONNECTED
-            if (!lUp || !rUp) {
-                return "양쪽 이어버드가 연결된 상태에서 다시 시도해 주세요."
-            }
-            return if (primeXm4AutoConnect(ctx, leProxy)) null
-            else "L→R 재정렬을 완료하지 못했습니다. 다시 시도해 주세요."
-        }
         fun invokeBud(dev: BluetoothDevice, cmd: String) {
             val res = BluetoothDevice::class.java.getMethod(cmd).invoke(dev)
-            Log.i(TAG, "XM4 reapply(os-order) $cmd result=$res")
+            Log.i(TAG, "XM4 reapply(leftFirst=$leftFirst) $cmd result=$res")
         }
         val heldFocus = holdTransientAudioFocus(ctx)
         return try {
+            // Always tear down both buds first so any existing CIG (e.g. R=CIS 0) or
+            // CSIP active-lead group disconnect cannot abort L-first reordering.
             runCatching { invokeBud(budR, "disconnect") }
             runCatching { invokeBud(budL, "disconnect") }
             val downDeadline = SystemClock.elapsedRealtime() + 4_500L
@@ -1119,6 +1148,49 @@ object BluetoothBridge {
                 runCatching { Thread.sleep(150) }
             }
             runCatching { Thread.sleep(500) }
+            if (leftFirst) {
+                runCatching { invokeBud(budL, "connect") }
+                val buds = listOf(budL, budR)
+                val lDeadline = SystemClock.elapsedRealtime() + 6_000L
+                var retriedDisconnectR = false
+                var readyForPrime = false
+                while (SystemClock.elapsedRealtime() < lDeadline) {
+                    val lUp = leProxy.getConnectionState(budL) == BluetoothProfile.STATE_CONNECTED
+                    val rUp = leProxy.getConnectionState(budR) == BluetoothProfile.STATE_CONNECTED
+                    val routed = Xm4Live.routed(ctx, buds)
+                    when (decideXm4LeftPrimeAction(lUp, rUp, routed, false, retriedDisconnectR)) {
+                        Xm4LeftPrimeAction.PRIME_LEFT -> {
+                            readyForPrime = true
+                            break
+                        }
+                        Xm4LeftPrimeAction.DISCONNECT_R_ONCE -> {
+                            retriedDisconnectR = true
+                            runCatching { invokeBud(budR, "disconnect") }
+                        }
+                        Xm4LeftPrimeAction.WAIT -> {}
+                    }
+                    runCatching { Thread.sleep(120) }
+                }
+                if (!readyForPrime) {
+                    Log.w(TAG, "XM4 reapply(leftFirst=true) timed out waiting for solo L route")
+                    return "L→R 재정렬을 완료하지 못했습니다. 다시 시도해 주세요."
+                }
+                val primeDoneMs = primeXm4LeftCis0(
+                    ctx = ctx,
+                    budR = budR,
+                    budL = budL,
+                    isRConnected = { leProxy.getConnectionState(budR) == BluetoothProfile.STATE_CONNECTED },
+                    connectR = { invokeBud(budR, "connect") }
+                )
+                return if (primeDoneMs > 0L && buds.all {
+                        leProxy.getConnectionState(it) == BluetoothProfile.STATE_CONNECTED
+                    }
+                ) {
+                    null
+                } else {
+                    "L→R 재정렬을 완료하지 못했습니다. 다시 시도해 주세요."
+                }
+            }
             // Reconnect in OS-default R-then-L order without L-first silent priming.
             runCatching { invokeBud(budR, "connect") }
             runCatching { Thread.sleep(350) }
@@ -1132,11 +1204,11 @@ object BluetoothBridge {
             }
             "양쪽 이어버드 재연결을 확인하지 못했습니다."
         } finally {
-            if (leProxy.getConnectionState(budR) != BluetoothProfile.STATE_CONNECTED) {
-                runCatching { invokeBud(budR, "connect") }
-            }
             if (leProxy.getConnectionState(budL) != BluetoothProfile.STATE_CONNECTED) {
                 runCatching { invokeBud(budL, "connect") }
+            }
+            if (leProxy.getConnectionState(budR) != BluetoothProfile.STATE_CONNECTED) {
+                runCatching { invokeBud(budR, "connect") }
             }
             releaseTransientAudioFocus(heldFocus)
         }

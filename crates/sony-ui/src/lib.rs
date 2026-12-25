@@ -270,6 +270,23 @@ pub struct StreamRecoveryState {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShizukuState {
+    pub supported: bool,
+    pub user_enabled: bool,
+    pub installed: bool,
+    pub binder_alive: bool,
+    pub permission_granted: bool,
+    pub xm4_75ms_enabled: bool,
+    pub xm4_75ms_live: bool,
+}
+
+impl ShizukuState {
+    pub fn is_ready(self) -> bool {
+        self.supported && self.user_enabled && self.binder_alive && self.permission_granted
+    }
+}
+
 pub trait SonyBackend {
     fn refresh_devices(&mut self);
     fn is_refreshing(&self) -> bool {
@@ -289,6 +306,10 @@ pub trait SonyBackend {
     fn clear_error(&mut self);
     fn xm4_le_profile(&self) -> Option<Xm4LeProfile> { None }
     fn set_xm4_le_profile(&mut self, _profile: Xm4LeProfile) {}
+    fn shizuku_state(&self) -> ShizukuState { ShizukuState::default() }
+    fn set_shizuku_enabled(&mut self, _enabled: bool) {}
+    fn request_shizuku_permission(&mut self) {}
+    fn set_xm4_75ms_codec(&mut self, _enabled: bool) {}
     fn take_ui_toast(&mut self) -> Option<String> { None }
     fn stream_recovery_state(&self) -> Option<StreamRecoveryState> { None }
     fn set_stream_recovery_auto(&mut self, _enabled: bool) {}
@@ -673,6 +694,10 @@ impl<B: SonyBackend> SonyLightApp<B> {
         let mut new_toast: Option<String> = None;
         let mut next_xm4_le_profile: Option<Xm4LeProfile> = None;
         let xm4_le_profile = self.backend.xm4_le_profile();
+        let shizuku_state = self.backend.shizuku_state();
+        let mut next_shizuku_enabled: Option<bool> = None;
+        let mut req_shizuku_permission = false;
+        let mut next_xm4_75ms_codec: Option<bool> = None;
         if let Some((mac, started, refreshed)) = self.removing.as_mut() {
             let mp = &self.backend.state().multipoint;
             if mp.route_received && !mp.devices.iter().any(|d| d.mac == *mac) {
@@ -965,6 +990,8 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                             &mut requested_route,
                                             xm4_le_profile,
                                             &mut next_xm4_le_profile,
+                                            shizuku_state,
+                                            &mut next_xm4_75ms_codec,
                                             &mut pending_actions,
                                             &mut new_toast,
                                         );
@@ -1043,6 +1070,17 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                         ui.add_space(10.0);
                                     }
                                     panels::draw_notice_reset_row(ui, current_notice_prefs, &mut reset_notices);
+                                    if shizuku_state.supported {
+                                        ui.add_space(10.0);
+                                        hairline(ui);
+                                        ui.add_space(10.0);
+                                        panels::draw_shizuku_settings_row(
+                                            ui,
+                                            shizuku_state,
+                                            &mut next_shizuku_enabled,
+                                            &mut req_shizuku_permission,
+                                        );
+                                    }
                                     if cfg!(target_os = "android") && (
                                         self.backend.state().model_name.eq_ignore_ascii_case("WF-1000XM6")
                                         || self.backend.devices().iter().any(|d| d.name.eq_ignore_ascii_case("WF-1000XM6"))
@@ -1079,6 +1117,22 @@ impl<B: SonyBackend> SonyLightApp<B> {
             }
         }
 
+        if let Some(en) = next_shizuku_enabled {
+            self.backend.set_shizuku_enabled(en);
+            ctx.request_repaint();
+        }
+        if req_shizuku_permission {
+            self.backend.request_shizuku_permission();
+            ctx.request_repaint();
+        }
+        if let Some(en) = next_xm4_75ms_codec {
+            self.backend.set_xm4_75ms_codec(en);
+            new_toast = Some(if en {
+                "7.5ms 왜곡 방지 코덱 적용 중…".into()
+            } else {
+                "기본 코덱(10ms)으로 복원 중…".into()
+            });
+        }
         if let Some(profile) = next_xm4_le_profile {
             if Some(profile) != xm4_le_profile {
                 self.backend.set_xm4_le_profile(profile);
@@ -2488,5 +2542,137 @@ mod motion_tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
         assert!(!app.show_xm4_pairing_notice);
         assert!(!app.xm4_first_setup);
+    }
+
+    #[test]
+    fn shizuku_settings_gate_xm4_75ms_codec_block_on_connect_tab() {
+        struct ShizukuMock {
+            state: DeviceState,
+            shizuku: ShizukuState,
+            codec_calls: Vec<bool>,
+        }
+        impl SonyBackend for ShizukuMock {
+            fn refresh_devices(&mut self) {}
+            fn devices(&self) -> &[BluetoothDeviceEntry] { &[] }
+            fn connect(&mut self, _: &BluetoothDeviceEntry) {}
+            fn disconnect(&mut self) {}
+            fn send_action(&mut self, _: DeviceAction) {}
+            fn poll(&mut self) -> bool { false }
+            fn state(&self) -> &DeviceState { &self.state }
+            fn is_connecting(&self) -> bool { false }
+            fn last_error(&self) -> Option<&str> { None }
+            fn clear_error(&mut self) {}
+            fn shizuku_state(&self) -> ShizukuState { self.shizuku }
+            fn set_shizuku_enabled(&mut self, enabled: bool) {
+                self.shizuku.user_enabled = enabled;
+            }
+            fn set_xm4_75ms_codec(&mut self, enabled: bool) {
+                self.codec_calls.push(enabled);
+                self.shizuku.xm4_75ms_enabled = enabled;
+            }
+        }
+
+        let mut app = SonyLightApp::new(
+            ShizukuMock {
+                state: sony_mdr_core::le_bridge::default_xm4_le_bridge_state("WF-1000XM4", "2.3.1"),
+                shizuku: ShizukuState {
+                    supported: true,
+                    user_enabled: false,
+                    installed: true,
+                    binder_alive: true,
+                    permission_granted: true,
+                    xm4_75ms_enabled: false,
+                    xm4_75ms_live: false,
+                },
+                codec_calls: Vec::new(),
+            },
+            0.0,
+        );
+        app.active_tab = ActiveTab::Connect;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut SonyLightApp<ShizukuMock>, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(378.0, 800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.render(ctx),
+            )
+        };
+        let labels_of = |out: &egui::FullOutput| -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let bounds = |out: &egui::FullOutput, label: &str| {
+            out.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+
+        // 1. While Shizuku toggle is OFF, Connect tab shows disabled "Shizuku 꺼짐" card
+        //    and clicking the right-side switch area must NOT trigger set_xm4_75ms_codec.
+        let out_disabled = frame(&mut app, vec![]);
+        let labels = labels_of(&out_disabled);
+        assert!(labels.contains(&"7.5ms 왜곡 방지 코덱".to_string()), "{labels:?}");
+        assert!(labels.contains(&"Shizuku 꺼짐".to_string()), "{labels:?}");
+        let click_codec = |app: &mut SonyLightApp<ShizukuMock>| {
+            let out = frame(app, vec![]);
+            let title = bounds(&out, "7.5ms 왜곡 방지 코덱").unwrap();
+            let pos = out.shapes.iter().find_map(|item| match &item.shape {
+                egui::Shape::Rect(r) if r.rect.size() == Vec2::new(44.0, 24.0)
+                    && r.rect.left() > title.right()
+                    && (r.rect.center().y - title.center().y).abs() < 40.0 =>
+                    Some(r.rect.center()),
+                _ => None,
+            }).expect("codec switch");
+            for pressed in [true, false] {
+                frame(app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+        };
+        click_codec(&mut app);
+        assert!(app.backend.codec_calls.is_empty());
+
+        // 2. App Settings popover shows "Shizuku 사용".
+        app.show_app_settings = true;
+        let _ = frame(&mut app, vec![]);
+        let out_settings = frame(&mut app, vec![]);
+        assert!(labels_of(&out_settings).contains(&"Shizuku 사용".to_string()));
+        app.show_app_settings = false;
+
+        // 3. Both a live service and permission are required, including after service loss.
+        app.backend.shizuku.user_enabled = true;
+        app.backend.shizuku.permission_granted = false;
+        click_codec(&mut app);
+        assert!(app.backend.codec_calls.is_empty());
+        app.backend.shizuku.permission_granted = true;
+        let out_ready = frame(&mut app, vec![]);
+        let labels_ready = labels_of(&out_ready);
+        assert!(labels_ready.contains(&"Shizuku 연동".to_string()), "{labels_ready:?}");
+        click_codec(&mut app);
+        assert_eq!(app.backend.codec_calls, [true]);
+        app.backend.shizuku.binder_alive = false;
+        click_codec(&mut app);
+        assert_eq!(app.backend.codec_calls, [true]);
+        app.backend.shizuku.binder_alive = true;
+        click_codec(&mut app);
+        assert_eq!(app.backend.codec_calls, [true, false]);
     }
 }

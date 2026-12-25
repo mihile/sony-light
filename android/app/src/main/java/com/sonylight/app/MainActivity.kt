@@ -87,6 +87,7 @@ class MainActivity : NativeActivity() {
         EarbudLinkReceiver.startIfPermitted(applicationContext)
         Xm4LowLatency.syncFromForeground(this)
         Xm4AutoReconnect.syncWatcher(applicationContext)
+        ShizukuCodec.refreshLiveCodecAsync(applicationContext, applySavedIfNeeded = true)
         if (intent.getBooleanExtra("show_stream_settings", false)) {
             intent.removeExtra("show_stream_settings")
             openRecoveryRequested.set(true)

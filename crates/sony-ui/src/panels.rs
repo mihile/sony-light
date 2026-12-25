@@ -874,6 +874,8 @@ pub fn draw_connect_tab(
     xm4_le_profile: Option<crate::Xm4LeProfile>,
     #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
     next_xm4_le_profile: &mut Option<crate::Xm4LeProfile>,
+    shizuku_state: crate::ShizukuState,
+    next_xm4_75ms_codec: &mut Option<bool>,
     actions: &mut Vec<DeviceAction>,
     toast: &mut Option<String>,
 ) {
@@ -1037,6 +1039,10 @@ pub fn draw_connect_tab(
             }
         });
         ui.add_space(10.0);
+        if is_xm4 && (enabled || active) && shizuku_state.supported {
+            draw_xm4_shizuku_codec_card(ui, state, shizuku_state, next_xm4_75ms_codec);
+            ui.add_space(10.0);
+        }
     }
 
     let xm4_multipoint_locked = is_xm4
@@ -1491,6 +1497,128 @@ pub(super) fn draw_notice_reset_row(
                 {
                     *reset_notices = true;
                 }
+            });
+        });
+    });
+}
+
+pub(super) fn draw_shizuku_settings_row(
+    ui: &mut Ui,
+    shizuku: crate::ShizukuState,
+    next_enabled: &mut Option<bool>,
+    req_permission: &mut bool,
+) {
+    let mut enabled = shizuku.user_enabled;
+    let (subtitle, sub_col) = if !shizuku.user_enabled {
+        ("WF-1000XM4 7.5ms 왜곡 방지 코덱 설정에 사용합니다.", TEXT_MUTED)
+    } else if !shizuku.installed {
+        ("Shizuku 앱이 설치되어 있지 않습니다.", SONY_AMBER)
+    } else if !shizuku.binder_alive {
+        ("Shizuku 서비스가 실행 중이지 않습니다.", SONY_AMBER)
+    } else if !shizuku.permission_granted {
+        ("Shizuku 권한 승인이 필요합니다.", SONY_AMBER)
+    } else {
+        ("연동됨 · 연결 탭에서 7.5ms 코덱 고정 가능", SONY_BLUE)
+    };
+
+    ui.horizontal(|ui| {
+        toggle_caption(ui, |ui| {
+            ui.label(RichText::new("Shizuku 사용").size(13.5));
+            ui.label(RichText::new(subtitle).size(11.5).color(sub_col));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if toggle_switch(ui, &mut enabled).changed() {
+                *next_enabled = Some(enabled);
+            }
+        });
+    });
+
+    if shizuku.user_enabled && shizuku.binder_alive && !shizuku.permission_granted {
+        ui.add_space(8.0);
+        if centered_button(
+            ui,
+            "Shizuku 권한 승인 요청",
+            Vec2::new(ui.available_width(), 28.0),
+            true,
+            SONY_BLUE,
+            SURFACE_CONTROL,
+            7.0,
+            12.0,
+        )
+        .clicked()
+        {
+            *req_permission = true;
+        }
+    }
+}
+
+fn draw_xm4_shizuku_codec_card(
+    ui: &mut Ui,
+    state: &DeviceState,
+    shizuku: crate::ShizukuState,
+    next_xm4_75ms: &mut Option<bool>,
+) {
+    let ready = shizuku.is_ready() && state.le_audio_pending.is_none();
+    card(ui, |ui| {
+        let mut on = shizuku.is_ready() && shizuku.xm4_75ms_enabled;
+        let (tag, subtitle, sub_col) = if !shizuku.user_enabled {
+            (
+                "Shizuku 꺼짐",
+                "상단 설정에서 'Shizuku 사용'을 켜면 활성화됩니다.",
+                TEXT_MUTED,
+            )
+        } else if !shizuku.installed {
+            (
+                "미설치",
+                "Shizuku 앱이 설치되어 있지 않아 비활성화되었습니다.",
+                SONY_AMBER,
+            )
+        } else if !shizuku.binder_alive {
+            (
+                "미연결",
+                "Shizuku 서비스가 실행 중이지 않아 비활성화되었습니다.",
+                SONY_AMBER,
+            )
+        } else if !shizuku.permission_granted {
+            (
+                "권한 필요",
+                "상단 설정에서 Shizuku 권한을 승인하면 활성화됩니다.",
+                SONY_AMBER,
+            )
+        } else if shizuku.xm4_75ms_live {
+            (
+                "Shizuku 연동",
+                "적용 중 · 48kHz / 7.5ms / 192kbps (좌우 더블링 방지)",
+                SONY_BLUE,
+            )
+        } else if shizuku.xm4_75ms_enabled {
+            (
+                "Shizuku 연동",
+                "켜짐 · LE 오디오 연결 시 48kHz / 7.5ms / 192kbps로 고정합니다.",
+                TEXT_SECONDARY,
+            )
+        } else {
+            (
+                "Shizuku 연동",
+                "48kHz · 7.5ms · 192kbps로 고정해 좌우 더블링을 방지합니다.",
+                TEXT_MUTED,
+            )
+        };
+
+        ui.add_enabled_ui(ready, |ui| {
+            ui.horizontal(|ui| {
+                toggle_caption(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("7.5ms 왜곡 방지 코덱").size(15.0).strong());
+                        spec_tag(ui, tag);
+                    });
+                    ui.label(RichText::new(subtitle).size(11.5).color(sub_col));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, &mut on).changed() {
+                        *next_xm4_75ms = Some(on);
+                    }
+                });
             });
         });
     });

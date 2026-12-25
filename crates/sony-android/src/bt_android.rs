@@ -340,6 +340,89 @@ mod jni_bridge {
         .unwrap_or_else(|e| format!("ERR:{e}"))
     }
 
+    pub fn get_shizuku_state() -> sony_ui::ShizukuState {
+        let raw = with_bridge(|env, cls| {
+            let v = env
+                .call_static_method(cls, "getShizukuState", "()Ljava/lang/String;", &[])
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            Ok(env
+                .get_string(&JString::from(v))
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default())
+        })
+        .unwrap_or_default();
+        let parts: Vec<&str> = raw.split('|').collect();
+        if parts.len() < 7 {
+            return sony_ui::ShizukuState::default();
+        }
+        sony_ui::ShizukuState {
+            supported: parts[0] == "1",
+            user_enabled: parts[1] == "1",
+            installed: parts[2] == "1",
+            binder_alive: parts[3] == "1",
+            permission_granted: parts[4] == "1",
+            xm4_75ms_enabled: parts[5] == "1",
+            xm4_75ms_live: parts[6] == "1",
+        }
+    }
+
+    pub fn set_shizuku_enabled(enabled: bool) -> String {
+        with_bridge(|env, cls| {
+            let v = env
+                .call_static_method(
+                    cls,
+                    "setShizukuEnabled",
+                    "(Z)Ljava/lang/String;",
+                    &[JValue::Bool(u8::from(enabled))],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            Ok(env
+                .get_string(&JString::from(v))
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default())
+        })
+        .unwrap_or_else(|e| format!("ERR:{e}"))
+    }
+
+    pub fn request_shizuku_permission() -> String {
+        with_bridge(|env, cls| {
+            let v = env
+                .call_static_method(cls, "requestShizukuPermission", "()Ljava/lang/String;", &[])
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            Ok(env
+                .get_string(&JString::from(v))
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default())
+        })
+        .unwrap_or_else(|e| format!("ERR:{e}"))
+    }
+
+    pub fn apply_xm4_codec_75ms(enabled: bool) -> String {
+        with_bridge(|env, cls| {
+            let v = env
+                .call_static_method(
+                    cls,
+                    "applyXm4Codec75ms",
+                    "(Z)Ljava/lang/String;",
+                    &[JValue::Bool(u8::from(enabled))],
+                )
+                .map_err(|e| e.to_string())?
+                .l()
+                .map_err(|e| e.to_string())?;
+            Ok(env
+                .get_string(&JString::from(v))
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default())
+        })
+        .unwrap_or_else(|e| format!("ERR:{e}"))
+    }
+
     pub fn get_stream_recovery_state() -> sony_ui::StreamRecoveryState {
         let raw = with_bridge(|env, cls| {
             let v = env
@@ -1401,8 +1484,65 @@ impl SonyBackend for AndroidBackend {
             }
         });
     }
+    fn shizuku_state(&self) -> sony_ui::ShizukuState {
+        jni_bridge::get_shizuku_state()
+    }
+    fn set_shizuku_enabled(&mut self, enabled: bool) {
+        let res = jni_bridge::set_shizuku_enabled(enabled);
+        let msg = res
+            .strip_prefix("OK:")
+            .or_else(|| res.strip_prefix("ERR:"))
+            .unwrap_or(&res)
+            .to_string();
+        if !msg.is_empty() {
+            let _ = self.toast_tx.send(msg);
+        }
+    }
+    fn request_shizuku_permission(&mut self) {
+        let res = jni_bridge::request_shizuku_permission();
+        let msg = res
+            .strip_prefix("OK:")
+            .or_else(|| res.strip_prefix("ERR:"))
+            .unwrap_or(&res)
+            .to_string();
+        if !msg.is_empty() {
+            let _ = self.toast_tx.send(msg);
+        }
+    }
+    fn set_xm4_75ms_codec(&mut self, enabled: bool) {
+        if enabled {
+            self.xm4_le_profile = match self.xm4_le_profile {
+                sony_ui::Xm4LeProfile::HighReliabilityLeftFirst => {
+                    sony_ui::Xm4LeProfile::LowLatencyLeftFirst
+                }
+                sony_ui::Xm4LeProfile::HighReliabilityOsDefault => {
+                    sony_ui::Xm4LeProfile::LowLatencyOsDefault
+                }
+                other => other,
+            };
+        }
+        let tx = self.toast_tx.clone();
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let res = jni_bridge::apply_xm4_codec_75ms(enabled);
+            let msg = res
+                .strip_prefix("OK:")
+                .or_else(|| res.strip_prefix("ERR:"))
+                .unwrap_or(&res)
+                .to_string();
+            if !msg.is_empty() {
+                let _ = tx.send(msg);
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
     fn take_ui_toast(&mut self) -> Option<String> {
-        self.toast_rx.try_recv().ok()
+        let msg = self.toast_rx.try_recv().ok()?;
+        // Android can reject a profile change or switch to low latency for 7.5 ms.
+        self.xm4_le_profile = sony_ui::Xm4LeProfile::from_code(jni_bridge::get_xm4_le_profile());
+        Some(msg)
     }
     fn stream_recovery_state(&self) -> Option<sony_ui::StreamRecoveryState> {
         Some(jni_bridge::get_stream_recovery_state())
