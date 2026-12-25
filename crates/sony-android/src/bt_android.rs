@@ -311,35 +311,6 @@ mod jni_bridge {
         .unwrap_or(false)
     }
 
-    pub fn get_xm4_le_profile() -> i32 {
-        with_bridge(|env, cls| {
-            env.call_static_method(cls, "getXm4LeProfile", "()I", &[])
-                .and_then(|v| v.i())
-                .map_err(|e| e.to_string())
-        })
-        .unwrap_or(0)
-    }
-
-    pub fn apply_xm4_le_profile(code: i32) -> String {
-        with_bridge(|env, cls| {
-            let v = env
-                .call_static_method(
-                    cls,
-                    "applyXm4LeProfile",
-                    "(I)Ljava/lang/String;",
-                    &[JValue::Int(code)],
-                )
-                .map_err(|e| e.to_string())?
-                .l()
-                .map_err(|e| e.to_string())?;
-            Ok(env
-                .get_string(&JString::from(v))
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default())
-        })
-        .unwrap_or_else(|e| format!("ERR:{e}"))
-    }
-
     pub fn get_shizuku_state() -> sony_ui::ShizukuState {
         let raw = with_bridge(|env, cls| {
             let v = env
@@ -1402,7 +1373,6 @@ pub struct AndroidBackend {
     cmd_tx: Option<Sender<WorkerCmd>>,
     evt_rx: Option<sony_ui::DeviceReceiver>,
     notice_prefs: sony_ui::NoticePrefs,
-    xm4_le_profile: sony_ui::Xm4LeProfile,
     toast_tx: Sender<String>,
     toast_rx: mpsc::Receiver<String>,
 }
@@ -1414,18 +1384,10 @@ impl AndroidBackend {
             log::error!("Android JNI init failed: {e}");
             last_error = Some(e);
         }
-        let (notice_prefs, xm4_le_profile, xm4_pair_ready) = if last_error.is_none() {
-            (
-                jni_bridge::get_notice_prefs(),
-                sony_ui::Xm4LeProfile::from_code(jni_bridge::get_xm4_le_profile()),
-                jni_bridge::xm4_pair_registered(),
-            )
+        let (notice_prefs, xm4_pair_ready) = if last_error.is_none() {
+            (jni_bridge::get_notice_prefs(), jni_bridge::xm4_pair_registered())
         } else {
-            (
-                sony_ui::NoticePrefs::default(),
-                sony_ui::Xm4LeProfile::LowLatencyLeftFirst,
-                false,
-            )
+            (sony_ui::NoticePrefs::default(), false)
         };
         let (toast_tx, toast_rx) = mpsc::channel();
         Self {
@@ -1441,7 +1403,6 @@ impl AndroidBackend {
             cmd_tx: None,
             evt_rx: None,
             notice_prefs,
-            xm4_le_profile,
             toast_tx,
             toast_rx,
         }
@@ -1459,30 +1420,6 @@ impl SonyBackend for AndroidBackend {
 
     fn open_bluetooth_settings(&self) {
         jni_bridge::open_bluetooth_settings();
-    }
-    fn xm4_le_profile(&self) -> Option<sony_ui::Xm4LeProfile> {
-        Some(self.xm4_le_profile)
-    }
-    fn set_xm4_le_profile(&mut self, profile: sony_ui::Xm4LeProfile) {
-        self.xm4_le_profile = profile;
-        let tx = self.toast_tx.clone();
-        let ctx = self.ctx.clone();
-        let code = profile.to_code();
-        thread::spawn(move || {
-            let res = jni_bridge::apply_xm4_le_profile(code);
-            let msg = res
-                .strip_prefix("OK:")
-                .or_else(|| res.strip_prefix("SAVED:"))
-                .or_else(|| res.strip_prefix("ERR:"))
-                .unwrap_or(&res)
-                .to_string();
-            if !msg.is_empty() {
-                let _ = tx.send(msg);
-                if let Some(c) = ctx {
-                    c.request_repaint();
-                }
-            }
-        });
     }
     fn shizuku_state(&self) -> sony_ui::ShizukuState {
         jni_bridge::get_shizuku_state()
@@ -1510,17 +1447,6 @@ impl SonyBackend for AndroidBackend {
         }
     }
     fn set_xm4_75ms_codec(&mut self, enabled: bool) {
-        if enabled {
-            self.xm4_le_profile = match self.xm4_le_profile {
-                sony_ui::Xm4LeProfile::HighReliabilityLeftFirst => {
-                    sony_ui::Xm4LeProfile::LowLatencyLeftFirst
-                }
-                sony_ui::Xm4LeProfile::HighReliabilityOsDefault => {
-                    sony_ui::Xm4LeProfile::LowLatencyOsDefault
-                }
-                other => other,
-            };
-        }
         let tx = self.toast_tx.clone();
         let ctx = self.ctx.clone();
         thread::spawn(move || {
@@ -1539,10 +1465,7 @@ impl SonyBackend for AndroidBackend {
         });
     }
     fn take_ui_toast(&mut self) -> Option<String> {
-        let msg = self.toast_rx.try_recv().ok()?;
-        // Android can reject a profile change or switch to low latency for 7.5 ms.
-        self.xm4_le_profile = sony_ui::Xm4LeProfile::from_code(jni_bridge::get_xm4_le_profile());
-        Some(msg)
+        self.toast_rx.try_recv().ok()
     }
     fn stream_recovery_state(&self) -> Option<sony_ui::StreamRecoveryState> {
         Some(jni_bridge::get_stream_recovery_state())

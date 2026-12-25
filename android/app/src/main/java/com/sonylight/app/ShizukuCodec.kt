@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Optional Shizuku integration for applying WF-1000XM4's distortion-free
+ * Optional Shizuku integration for applying WF-1000XM4's low-latency
  * 48 kHz / 7.5 ms / 90 B (192 kbps stereo) LC3 codec preference via
  * IBluetoothLeAudio.setCodecConfigPreference (which requires BLUETOOTH_PRIVILEGED).
  */
@@ -50,10 +50,8 @@ internal object ShizukuCodec {
         val isReady: Boolean
             get() = supported && userEnabled && binderAlive && permissionGranted
 
-        fun canSwitchToHighReliability(resetCodec: () -> Boolean): Boolean {
-            if (!xm4Codec75ms && !xm4Live75ms) return true
-            return isReady && resetCodec()
-        }
+        fun canWriteCodec(enable75ms: Boolean, keeperRunning: Boolean): Boolean =
+            isReady && (!enable75ms || keeperRunning)
 
         fun encode(): String = listOf(
             supported,
@@ -141,12 +139,16 @@ internal object ShizukuCodec {
             .getBoolean(KEY_XM4_75MS_ENABLED, false)
     }.getOrDefault(false)
 
-    internal fun save75msPreferred(context: Context, enabled: Boolean) {
+    private fun save75msPreferred(context: Context, enabled: Boolean) {
         runCatching {
             context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_XM4_75MS_ENABLED, enabled)
                 .commit()
+        }
+        // The notification runs in a different process and cannot rely on cached preferences.
+        if (Xm4LowLatency.isKeeperProcessRunning(context)) {
+            Xm4LowLatency.startKeeperService(context, pendingConnect = false)
         }
     }
 
@@ -408,8 +410,7 @@ internal object ShizukuCodec {
         worker.execute { refreshLiveCodec(app, applySavedIfNeeded) }
     }
 
-    // Serialize foreground / reconnect refreshes with manual writes. A stale refresh
-    // must never reapply 7.5 ms while high reliability is being selected.
+    // Serialize reconnects with manual writes so a stale read cannot undo a reset.
     @RequiresApi(33)
     @Synchronized
     private fun refreshLiveCodec(app: Context, applySavedIfNeeded: Boolean) {
@@ -437,9 +438,8 @@ internal object ShizukuCodec {
             if (isLive75 && !is75msPreferred(app)) {
                 // Adopt already-active 48kHz/7.5ms/90B setting into app preference.
                 save75msPreferred(app, true)
-            } else if (!isLive75 && applySavedIfNeeded && isUserEnabled(app) &&
-                is75msPreferred(app) && Xm4LowLatency.isXm4LeConnected(app) &&
-                Xm4LowLatency.isLowLatencyEnabled(app)
+            } else if (!isLive75 && applySavedIfNeeded && is75msPreferred(app) &&
+                Xm4LowLatency.isXm4LeConnected(app) && awaitKeeper(app)
             ) {
                 applyInternal(app, svc, attr, groupId, enable75ms = true)
             }
@@ -496,7 +496,9 @@ internal object ShizukuCodec {
                 0, 0, 0, 0, 0
             )
         }
-        check(snapshot(app).isReady) { "Shizuku 연동 상태를 확인해 주세요." }
+        check(snapshot(app).canWriteCodec(enable75ms, Xm4LowLatency.isKeeperProcessRunning(app))) {
+            "Shizuku 연동과 저지연 서비스 상태를 확인해 주세요."
+        }
         writeCodecPreference(svc, groupId, inCfg, outCfg, attr)
         if (Xm4LowLatency.isXm4LeConnected(app)) {
             SystemClock.sleep(900)
@@ -512,6 +514,16 @@ internal object ShizukuCodec {
         }
         live75msCached = false
         return true
+    }
+
+    // A foreground launch arms :le_keep asynchronously. Do not request 7.5 ms
+    // on a cold connection until the low-latency process is running.
+    private fun awaitKeeper(app: Context): Boolean {
+        repeat(15) {
+            if (Xm4LowLatency.isKeeperProcessRunning(app)) return true
+            SystemClock.sleep(100)
+        }
+        return Xm4LowLatency.isKeeperProcessRunning(app)
     }
 
     /**
@@ -532,15 +544,14 @@ internal object ShizukuCodec {
             return "ERR:Shizuku 권한을 먼저 승인해 주세요."
         }
 
-        // 48kHz / 7.5ms / 90B MUST run with Low-Latency (:le_keep GAME BN=1);
-        // High_Reliability (84.57ms / BN>=2) causes severe distortion in both ears.
-        if (enable75ms && !Xm4LowLatency.isLowLatencyEnabled(app)) {
-            Xm4LowLatency.setLowLatencyEnabled(app, true)
-            Xm4LowLatency.notifyPrefsChanged(app)
-            if (Xm4LowLatency.isXm4LeConnected(app)) {
-                Xm4LowLatency.armFromForeground(app, pendingConnect = true)
-                SystemClock.sleep(350)
+        if (enable75ms) {
+            if (!Xm4LowLatency.isXm4LeConnected(app)) {
+                save75msPreferred(app, true)
+                notifyChanged()
+                return "OK:저장됨 · WF-1000XM4 LE 연결 시 7.5ms(192kbps)가 적용됩니다."
             }
+            Xm4LowLatency.armFromForeground(app, pendingConnect = false)
+            if (!awaitKeeper(app)) return "ERR:저지연 서비스가 시작되지 않아 7.5ms를 적용하지 않았습니다."
         }
 
         val res = withPrivilegedLeAudio(app) { _, svc, attr, buds, groupId ->
@@ -571,16 +582,6 @@ internal object ShizukuCodec {
         return res.getOrElse { e ->
             Log.w(TAG, "applyXm4Codec75ms($enable75ms) failed", e)
             "ERR:코덱 설정 실패: ${e.message ?: e.javaClass.simpleName}"
-        }
-    }
-
-    // Keep low latency and the saved preference until the reset succeeds.
-    @Synchronized
-    fun prepareHighReliability(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < 33) return true
-        val app = context.applicationContext
-        return snapshot(app).canSwitchToHighReliability {
-            applyXm4Codec75ms(app, enable75ms = false).startsWith("OK:")
         }
     }
 }

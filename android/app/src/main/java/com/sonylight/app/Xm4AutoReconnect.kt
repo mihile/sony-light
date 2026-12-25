@@ -214,27 +214,24 @@ internal object Xm4AutoReconnect {
             return
         }
         prefs.edit().putLong(KEY_LAST_ATTEMPT_MS, nowMs).apply()
-        val leftFirst = Xm4LowLatency.isLeftFirstEnabled(appCtx)
-        val primary = if (leftFirst) budL else budR
-        val secondary = if (leftFirst) budR else budL
         val pending = receiver.goAsync()
         Thread({
             try {
                 // Connecting one bud in a bonded CSIP group wakes Android's LeAudioService
                 // to join both buds; follow up with the peer if needed.
-                val r1 = runCatching { BluetoothDevice::class.java.getMethod("connect").invoke(primary) }
+                val r1 = runCatching { BluetoothDevice::class.java.getMethod("connect").invoke(budR) }
                     .getOrElse { it.javaClass.simpleName }
-                Log.i(TAG, "XM4 General Announcement seen -> connect(${primary.address})=$r1")
+                Log.i(TAG, "XM4 General Announcement seen -> initial connect=$r1")
                 runCatching { Thread.sleep(1500) }
                 val r2Connected = runCatching {
                     bm.getConnectedDevices(BluetoothProfile.GATT).any {
-                        it.address.equals(secondary.address, true)
+                        it.address.equals(budL.address, true)
                     }
                 }.getOrDefault(false)
                 if (!r2Connected) {
-                    val r2 = runCatching { BluetoothDevice::class.java.getMethod("connect").invoke(secondary) }
+                    val r2 = runCatching { BluetoothDevice::class.java.getMethod("connect").invoke(budL) }
                         .getOrElse { it.javaClass.simpleName }
-                    Log.i(TAG, "XM4 peer follow-up connect(${secondary.address})=$r2")
+                    Log.i(TAG, "XM4 peer follow-up connect=$r2")
                 }
             } finally {
                 pending.finish()

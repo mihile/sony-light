@@ -212,51 +212,6 @@ impl<'a> HeaderCodec<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Xm4LeProfile {
-    LowLatencyLeftFirst,
-    LowLatencyOsDefault,
-    HighReliabilityLeftFirst,
-    HighReliabilityOsDefault,
-}
-
-impl Xm4LeProfile {
-    pub const ALL: [Self; 4] = [
-        Self::LowLatencyLeftFirst,
-        Self::LowLatencyOsDefault,
-        Self::HighReliabilityLeftFirst,
-        Self::HighReliabilityOsDefault,
-    ];
-
-    pub fn from_code(code: i32) -> Self {
-        match code {
-            0 => Self::LowLatencyLeftFirst,
-            1 => Self::LowLatencyOsDefault,
-            2 => Self::HighReliabilityLeftFirst,
-            3 => Self::HighReliabilityOsDefault,
-            _ => Self::LowLatencyLeftFirst,
-        }
-    }
-
-    pub fn to_code(self) -> i32 {
-        match self {
-            Self::LowLatencyLeftFirst => 0,
-            Self::LowLatencyOsDefault => 1,
-            Self::HighReliabilityLeftFirst => 2,
-            Self::HighReliabilityOsDefault => 3,
-        }
-    }
-
-    pub fn label_ko(self) -> &'static str {
-        match self {
-            Self::LowLatencyLeftFirst => "저지연 (10ms) · L→R",
-            Self::LowLatencyOsDefault => "저지연 (10ms) · 기본",
-            Self::HighReliabilityLeftFirst => "고신뢰도 (20ms) · L→R",
-            Self::HighReliabilityOsDefault => "고신뢰도 (20ms) · 기본",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamRecoveryState {
     pub supported: bool,
@@ -304,8 +259,6 @@ pub trait SonyBackend {
     fn is_connecting(&self) -> bool;
     fn last_error(&self) -> Option<&str>;
     fn clear_error(&mut self);
-    fn xm4_le_profile(&self) -> Option<Xm4LeProfile> { None }
-    fn set_xm4_le_profile(&mut self, _profile: Xm4LeProfile) {}
     fn shizuku_state(&self) -> ShizukuState { ShizukuState::default() }
     fn set_shizuku_enabled(&mut self, _enabled: bool) {}
     fn request_shizuku_permission(&mut self) {}
@@ -692,8 +645,6 @@ impl<B: SonyBackend> SonyLightApp<B> {
 
         let mut pending_actions = Vec::new();
         let mut new_toast: Option<String> = None;
-        let mut next_xm4_le_profile: Option<Xm4LeProfile> = None;
-        let xm4_le_profile = self.backend.xm4_le_profile();
         let shizuku_state = self.backend.shizuku_state();
         let mut next_shizuku_enabled: Option<bool> = None;
         let mut req_shizuku_permission = false;
@@ -988,8 +939,6 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                             le_audio_locked,
                                             &mut request_xm4_le_switch,
                                             &mut requested_route,
-                                            xm4_le_profile,
-                                            &mut next_xm4_le_profile,
                                             shizuku_state,
                                             &mut next_xm4_75ms_codec,
                                             &mut pending_actions,
@@ -1132,12 +1081,6 @@ impl<B: SonyBackend> SonyLightApp<B> {
             } else {
                 "기본 코덱(10ms)으로 복원 중…".into()
             });
-        }
-        if let Some(profile) = next_xm4_le_profile {
-            if Some(profile) != xm4_le_profile {
-                self.backend.set_xm4_le_profile(profile);
-                new_toast = Some(format!("{} 적용 중…", profile.label_ko()));
-            }
         }
         if self.show_stream_recovery {
             let rec = self.backend.stream_recovery_state().unwrap_or_default();
@@ -2625,6 +2568,7 @@ mod motion_tests {
         let labels = labels_of(&out_disabled);
         assert!(labels.contains(&"7.5ms 왜곡 방지 코덱".to_string()), "{labels:?}");
         assert!(labels.contains(&"Shizuku 꺼짐".to_string()), "{labels:?}");
+        assert!(!labels.iter().any(|s| s == "프로파일" || s.contains("L→R") || s.contains("고신뢰도")));
         let click_codec = |app: &mut SonyLightApp<ShizukuMock>| {
             let out = frame(app, vec![]);
             let title = bounds(&out, "7.5ms 왜곡 방지 코덱").unwrap();

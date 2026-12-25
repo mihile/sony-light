@@ -16,7 +16,6 @@ internal data class StreamHealth(
     companion object {
         private val device = Regex("""Device \[([^\]]+)]\s*:\s*CONNECTED\b""")
         private val anyDevice = Regex("""Device \[([^\]]+)]\s*:""")
-        private val cisEntry = Regex("""^cis id:\s*([01])\b.*?\baddr:\s*([^\s,]+)""", RegexOption.IGNORE_CASE)
         private val count = Regex("""== ASEs \((\d+)\):""")
         private val row = Regex("""^\d+\s+(true|false)\s+(sink|source)\s+(\d+)\s*/\s*\d+\s+\d+\s+\d+\s+\d+\s+(\w+)\s+\(0x\w+\)\s+(\w+)\s+\(0x\w+\)\s+(\w+)\s+\(0x\w+\)$""")
 
@@ -50,51 +49,6 @@ internal data class StreamHealth(
                 }
             }
             return if (left != null && right != null && !left.equals(right, true)) left to right else null
-        }
-
-        /** Read the current group's CIS table only. A reserved second CIS need not be streaming yet. */
-        fun parseCis0Owner(
-            lines: Sequence<String>, leftAddr: String, rightAddr: String, requireStereo: Boolean = false
-        ): String? {
-            if (leftAddr.length < 5 || rightAddr.length < 5) return null
-            val leftTail = leftAddr.takeLast(5)
-            val rightTail = rightAddr.takeLast(5)
-            if (leftTail.equals(rightTail, ignoreCase = true)) return null
-            val section = lines.dropWhile { !it.contains("== Active Groups:") }
-                .map { it.trim() }.take(320)
-                .dropWhile { !it.contains("Group (gID):") || !it.endsWith(", Enabled, Active (confirmed)") }
-                .drop(1).takeWhile { !it.contains("Group (gID)") && !it.contains("PACS [") }
-                .toList()
-            if (section.none { it.startsWith("Current state: STREAMING ") && it.contains("target state: STREAMING ") }) return null
-            fun side(masked: String?): String? = when {
-                masked == null || masked.length != 17 -> null
-                masked.endsWith(leftTail, true) -> "L"
-                masked.endsWith(rightTail, true) -> "R"
-                else -> null
-            }
-            val owners = mutableMapOf<String, String>()
-            for (line in section.dropWhile { !it.startsWith("== CISes (") }.drop(1)) {
-                if (!line.startsWith("cis id:")) break
-                val match = cisEntry.find(line) ?: continue
-                val (id, masked) = match.destructured
-                val owner = side(masked) ?: continue
-                if (owners.put(id, owner) != null) return null
-            }
-            val first = owners["0"] ?: return null
-            if (requireStereo) {
-                if (owners["1"] == null || owners["1"] == first) return null
-                var current: String? = null
-                val playing = mutableSetOf<String>()
-                for (line in section) {
-                    if (line.contains("Device [")) current = side(device.find(line)?.groupValues?.get(1))
-                    val fields = row.matchEntire(line)?.groupValues ?: continue
-                    if (!isStreamingSink(fields)) continue
-                    val id = fields[3]
-                    if (current == null || owners[id] != current || !playing.add(id)) return null
-                }
-                if (playing.size != 2) return null
-            }
-            return first
         }
 
         private fun isStreamingSink(fields: List<String>) =

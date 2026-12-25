@@ -870,10 +870,6 @@ pub fn draw_connect_tab(
     le_audio_locked: bool,
     request_xm4_le_switch: &mut bool,
     requested_route: &mut Option<crate::AudioRoute>,
-    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
-    xm4_le_profile: Option<crate::Xm4LeProfile>,
-    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
-    next_xm4_le_profile: &mut Option<crate::Xm4LeProfile>,
     shizuku_state: crate::ShizukuState,
     next_xm4_75ms_codec: &mut Option<bool>,
     actions: &mut Vec<DeviceAction>,
@@ -1004,19 +1000,6 @@ pub fn draw_connect_tab(
                         *requested_route = Some(if active { crate::AudioRoute::Classic } else { crate::AudioRoute::Lc3 });
                     }
                 });
-                #[cfg(target_os = "android")]
-                if let Some(current_profile) = xm4_le_profile {
-                    ui.add_space(9.0);
-                    hairline(ui);
-                    ui.add_space(8.0);
-                    draw_xm4_le_profile_row(ui, current_profile, next_xm4_le_profile, "xm4_le_profile_connect");
-                    ui.add_space(3.0);
-                    ui.label(
-                        RichText::new("재생에 문제가 있을 때 변경하세요.")
-                            .size(11.0)
-                            .color(TEXT_MUTED),
-                    );
-                }
                 {
                     ui.add_space(7.0);
                     ui.add_enabled_ui(state.connected && state.le_audio_pending.is_none(), |ui| {
@@ -1637,36 +1620,6 @@ mod locked_shake_tests {
         assert!(active_late && dx_late == 0.0 && alpha_late > 0.0 && alpha_late < 1.0);
         assert_eq!(locked_card_feedback(4.0, Some(1.0)), (0.0, 0.0, 0.0, false));
     }
-}
-
-#[cfg(target_os = "android")]
-fn draw_xm4_le_profile_row(
-    ui: &mut Ui,
-    current: crate::Xm4LeProfile,
-    selected_out: &mut Option<crate::Xm4LeProfile>,
-    id_salt: &str,
-) {
-    let mut picked = current;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("프로파일").size(13.5).color(TEXT_SECONDARY));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::ComboBox::from_id_salt(id_salt)
-                .selected_text(current.label_ko())
-                .width(178.0)
-                .show_ui(ui, |ui| {
-                    for opt in crate::Xm4LeProfile::ALL {
-                        let label = if opt == crate::Xm4LeProfile::LowLatencyLeftFirst {
-                            format!("{} (권장)", opt.label_ko())
-                        } else {
-                            opt.label_ko().to_string()
-                        };
-                        if ui.selectable_value(&mut picked, opt, label).changed() {
-                            *selected_out = Some(picked);
-                        }
-                    }
-                });
-        });
-    });
 }
 
 pub(super) fn draw_desktop_options(ui: &mut Ui, next: &mut crate::DesktopPrefs) {

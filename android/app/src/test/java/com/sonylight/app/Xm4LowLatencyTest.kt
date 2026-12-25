@@ -49,118 +49,25 @@ class Xm4LowLatencyTest {
         )
     }
 
-    @Test fun shouldAutoPrimeXm4LeftGuardsSdkSessionAndBothBuds() {
-        assertTrue(
-            Xm4LowLatency.shouldAutoPrimeXm4Left(
-                sdkInt = 37,
-                autoPrimeEnabled = true,
-                primedThisSession = false,
-                lConnected = true,
-                rConnected = true,
-                routed = true,
-                classicConnected = false
-            )
-        )
-        assertFalse(
-            Xm4LowLatency.shouldAutoPrimeXm4Left(
-                sdkInt = 36,
-                autoPrimeEnabled = true,
-                primedThisSession = false,
-                lConnected = true,
-                rConnected = true,
-                routed = true,
-                classicConnected = false
-            )
-        )
-        assertFalse(
-            Xm4LowLatency.shouldAutoPrimeXm4Left(
-                sdkInt = 37,
-                autoPrimeEnabled = false,
-                primedThisSession = false,
-                lConnected = true,
-                rConnected = true,
-                routed = true,
-                classicConnected = false
-            )
-        )
-        assertFalse(
-            Xm4LowLatency.shouldAutoPrimeXm4Left(
-                sdkInt = 37,
-                autoPrimeEnabled = true,
-                primedThisSession = true,
-                lConnected = true,
-                rConnected = true,
-                routed = true,
-                classicConnected = false
-            )
-        )
-        assertFalse(
-            Xm4LowLatency.shouldAutoPrimeXm4Left(
-                sdkInt = 37,
-                autoPrimeEnabled = true,
-                primedThisSession = false,
-                lConnected = true,
-                rConnected = false,
-                routed = true,
-                classicConnected = false
-            )
-        )
-        assertFalse(
-            Xm4LowLatency.shouldAutoPrimeXm4Left(
-                sdkInt = 37,
-                autoPrimeEnabled = true,
-                primedThisSession = false,
-                lConnected = true,
-                rConnected = true,
-                routed = false,
-                classicConnected = false
-            )
-        )
-        assertFalse(
-            Xm4LowLatency.shouldAutoPrimeXm4Left(
-                sdkInt = 37,
-                autoPrimeEnabled = true,
-                primedThisSession = false,
-                lConnected = true,
-                rConnected = true,
-                routed = true,
-                classicConnected = true
-            )
-        )
+    @Test fun notificationReleaseRequiresConfirmationWithout75ms() {
+        assertEquals(Xm4LowLatency.ReleaseStep.ASK_CONFIRM,
+            Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_REQUEST_RELEASE, false))
+        assertEquals(Xm4LowLatency.ReleaseStep.KEEP_NORMAL,
+            Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_CANCEL_RELEASE, false))
+        assertEquals(Xm4LowLatency.ReleaseStep.RELEASE_NOW,
+            Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_CONFIRM_RELEASE, false))
     }
 
-    @Test fun nextReleaseStepRequiresExplicitConfirmation() {
-        assertEquals(
-            Xm4LowLatency.ReleaseStep.ASK_CONFIRM,
-            Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_REQUEST_RELEASE)
-        )
-        assertEquals(
-            Xm4LowLatency.ReleaseStep.KEEP_NORMAL,
-            Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_CANCEL_RELEASE)
-        )
-        assertEquals(
-            Xm4LowLatency.ReleaseStep.RELEASE_NOW,
-            Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_RELEASE)
-        )
-        assertEquals(
-            Xm4LowLatency.ReleaseStep.KEEP_NORMAL,
-            Xm4LowLatency.nextReleaseStep(null)
-        )
+    @Test fun staleNotificationCannotDropLowLatencyWith75ms() {
+        for (action in listOf(Xm4LowLatency.ACTION_REQUEST_RELEASE, Xm4LowLatency.ACTION_CONFIRM_RELEASE, null)) {
+            assertEquals(Xm4LowLatency.ReleaseStep.KEEP_NORMAL, Xm4LowLatency.nextReleaseStep(action, true))
+        }
     }
 
-    @Test fun presetSummaryDescribesAllFourCombinations() {
-        assertEquals("저지연 (10ms) · L→R", Xm4LowLatency.presetSummary(true, true))
-        assertEquals("저지연 (10ms) · 기본", Xm4LowLatency.presetSummary(true, false))
-        assertEquals("고신뢰도 (20ms) · L→R", Xm4LowLatency.presetSummary(false, true))
-        assertEquals("고신뢰도 (20ms) · 기본", Xm4LowLatency.presetSummary(false, false))
-        assertEquals(0, Xm4LowLatency.profileCode(true, true))
-        assertEquals(1, Xm4LowLatency.profileCode(true, false))
-        assertEquals(2, Xm4LowLatency.profileCode(false, true))
-        assertEquals(3, Xm4LowLatency.profileCode(false, false))
-        assertEquals(true to true, Xm4LowLatency.decodeProfileCode(0))
-        assertEquals(true to false, Xm4LowLatency.decodeProfileCode(1))
-        assertEquals(false to true, Xm4LowLatency.decodeProfileCode(2))
-        assertEquals(false to false, Xm4LowLatency.decodeProfileCode(3))
-        assertEquals(true to true, Xm4LowLatency.decodeProfileCode(99))
+    @Test fun switchingToClassicAlwaysReleasesKeeper() {
+        for (codec75ms in listOf(true, false)) {
+            assertEquals(Xm4LowLatency.ReleaseStep.RELEASE_NOW,
+                Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_RELEASE, codec75ms))
+        }
     }
 }

@@ -35,31 +35,25 @@ import androidx.annotation.RequiresApi
 private const val TAG = "SonyLightXm4LL"
 
 /**
- * Keeps Android's LE Audio context in low-latency (10 ms, BN=1) mode while
+ * Keeps Android's LE Audio context in low-latency mode while
  * WF-1000XM4 LE Audio is connected.
  *
  * On Galaxy / Qualcomm Hamilton + WF-1000XM4 (2.3.1), Media High_Reliability
  * negotiates max_transport_latency=100 ms, rtn=13, which causes the controller
  * to schedule 20 ms ISO intervals with BN=2 and produces robotic LC3 distortion.
- * Android's LeAudioService switches to 48 kHz sink-only Low_Latency (10 ms, BN=1)
+ * Android's LeAudioService switches to 48 kHz sink-only Low_Latency (10 or 7.5 ms)
  * when a CATEGORY_GAME UID crosses importance <= 200 at IMPORTANCE_FOREGROUND (100)
  * and remains <= 200 (e.g. via a minimal :le_keep foreground service at 125).
  */
 internal object Xm4LowLatency {
     internal const val ACTION_KEEP = "com.sonylight.app.action.XM4_LL_KEEP"
-    internal const val ACTION_UPDATE_PREFS = "com.sonylight.app.action.XM4_LL_UPDATE_PREFS"
+    internal const val ACTION_CONFIRM_RELEASE = "com.sonylight.app.action.XM4_LL_CONFIRM_RELEASE"
     internal const val ACTION_REQUEST_RELEASE = "com.sonylight.app.action.XM4_LL_REQUEST_RELEASE"
     internal const val ACTION_CANCEL_RELEASE = "com.sonylight.app.action.XM4_LL_CANCEL_RELEASE"
     internal const val ACTION_RELEASE = "com.sonylight.app.action.XM4_LL_RELEASE"
     internal const val EXTRA_PENDING_CONNECT = "pending_connect"
-    internal const val EXTRA_AUTO_PRIME = "auto_prime"
-    internal const val EXTRA_SKIP_AUTO_PRIME = "skip_auto_prime"
-    internal const val EXTRA_LEFT_FIRST = "left_first"
+    internal const val EXTRA_CODEC_75MS = "codec_75ms"
     internal const val RELEASE_CONFIRM_TIMEOUT_MS = 8_000L
-
-    private const val PREFS_NAME = "sony_light_prefs"
-    private const val KEY_LOW_LATENCY = "xm4_le_low_latency"
-    private const val KEY_LEFT_FIRST = "xm4_le_left_first"
 
     private const val CHANNEL_KEEP = "xm4_le_keep"
     private const val CHANNEL_PROMPT = "xm4_le_arm"
@@ -122,95 +116,17 @@ internal object Xm4LowLatency {
     internal fun graceWindowMs(pendingConnect: Boolean): Long =
         if (pendingConnect) PENDING_CONNECT_GRACE_MS else DISCONNECT_GRACE_MS
 
-    internal fun presetSummary(lowLatency: Boolean, leftFirst: Boolean): String {
-        val mode = if (lowLatency) "저지연 (10ms)" else "고신뢰도 (20ms)"
-        val order = if (leftFirst) "L→R" else "기본"
-        return "$mode · $order"
-    }
-
-    /** Encodes (lowLatency, leftFirst) into a compact 0..3 profile code for Rust UI. */
-    internal fun profileCode(lowLatency: Boolean, leftFirst: Boolean): Int = when {
-        lowLatency && leftFirst -> 0
-        lowLatency && !leftFirst -> 1
-        !lowLatency && leftFirst -> 2
-        else -> 3
-    }
-
-    internal fun decodeProfileCode(code: Int): Pair<Boolean, Boolean> = when (code) {
-        0 -> true to true
-        1 -> true to false
-        2 -> false to true
-        3 -> false to false
-        else -> true to true
-    }
-
-    internal fun isLowLatencyEnabled(context: Context): Boolean = runCatching {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_LOW_LATENCY, true)
-    }.getOrDefault(true)
-
-    internal fun isLeftFirstEnabled(context: Context): Boolean = runCatching {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_LEFT_FIRST, true)
-    }.getOrDefault(true)
-
-    internal fun setLowLatencyEnabled(context: Context, enabled: Boolean) {
-        runCatching {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_LOW_LATENCY, enabled)
-                .commit()
-        }
-    }
-
-    internal fun setLeftFirstEnabled(context: Context, enabled: Boolean) {
-        runCatching {
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putBoolean(KEY_LEFT_FIRST, enabled)
-                .commit()
-        }
-    }
-
-    internal fun notifyPrefsChanged(context: Context) {
-        if (Build.VERSION.SDK_INT < 33) return
-        val appCtx = context.applicationContext
-        if (isKeeperProcessRunning(appCtx)) {
-            runCatching {
-                appCtx.startService(
-                    Intent(appCtx, Xm4LowLatencyService::class.java)
-                        .setAction(ACTION_UPDATE_PREFS)
-                        .putExtra(EXTRA_LEFT_FIRST, isLeftFirstEnabled(appCtx))
-                )
-            }
-        }
-    }
-
-    internal fun shouldAutoPrimeXm4Left(
-        sdkInt: Int,
-        autoPrimeEnabled: Boolean,
-        primedThisSession: Boolean,
-        lConnected: Boolean,
-        rConnected: Boolean,
-        routed: Boolean,
-        classicConnected: Boolean
-    ): Boolean = sdkInt >= 37 &&
-        autoPrimeEnabled &&
-        !primedThisSession &&
-        lConnected &&
-        rConnected &&
-        routed &&
-        !classicConnected
-
     internal enum class ReleaseStep { KEEP_NORMAL, ASK_CONFIRM, RELEASE_NOW }
 
     /**
      * Two-step notification release guard so an accidental tap on "해제" cannot
      * silently drop :le_keep and trigger BN=2 (MEDIA) distortion.
      */
-    internal fun nextReleaseStep(action: String?): ReleaseStep = when (action) {
-        ACTION_REQUEST_RELEASE -> ReleaseStep.ASK_CONFIRM
-        ACTION_RELEASE -> ReleaseStep.RELEASE_NOW
+    internal fun nextReleaseStep(action: String?, codec75ms: Boolean): ReleaseStep = when {
+        action == ACTION_RELEASE -> ReleaseStep.RELEASE_NOW // Explicit switch back to Classic.
+        codec75ms -> ReleaseStep.KEEP_NORMAL
+        action == ACTION_REQUEST_RELEASE -> ReleaseStep.ASK_CONFIRM
+        action == ACTION_CONFIRM_RELEASE -> ReleaseStep.RELEASE_NOW
         else -> ReleaseStep.KEEP_NORMAL
     }
 
@@ -276,9 +192,8 @@ internal object Xm4LowLatency {
     fun syncFromForeground(context: Context) {
         if (Build.VERSION.SDK_INT < 33 || !hasBtConnect(context)) return
         val appCtx = context.applicationContext
-        if (!isLowLatencyEnabled(appCtx)) return
         mainHandler.postDelayed({
-            if (isLowLatencyEnabled(appCtx) && isXm4LeConnected(appCtx)) {
+            if (isXm4LeConnected(appCtx)) {
                 startKeeperService(appCtx, pendingConnect = false)
             }
         }, FOREGROUND_SETTLE_MS)
@@ -288,10 +203,7 @@ internal object Xm4LowLatency {
     fun armFromForeground(context: Context, pendingConnect: Boolean) {
         if (Build.VERSION.SDK_INT < 33 || !hasBtConnect(context)) return
         val appCtx = context.applicationContext
-        if (!isLowLatencyEnabled(appCtx)) return
-        // Activity is already in foreground (100); starting keeper locks 125 across backgrounding.
-        // selectXm4Route performs its own L-first prime, so skip duplicate auto-prime in :le_keep.
-        startKeeperService(appCtx, pendingConnect, autoPrime = false, skipAutoPrime = true)
+        startKeeperService(appCtx, pendingConnect)
     }
 
     /** Called when user switches XM4 back to Classic audio. */
@@ -311,28 +223,22 @@ internal object Xm4LowLatency {
     fun onXm4AclConnected(context: Context) {
         if (!hasBtConnect(context)) return
         val appCtx = context.applicationContext
-        ShizukuCodec.refreshLiveCodecAsync(appCtx, applySavedIfNeeded = true)
-        if (!isLowLatencyEnabled(appCtx)) {
-            Log.i(TAG, "XM4 LE ACL connected -> low-latency disabled by user preference")
-            return
-        }
-        val autoPrime = isLeftFirstEnabled(appCtx)
         val action = decideArmAction(
             keeperRunning = isKeeperProcessRunning(appCtx),
             uidImportance = currentUidImportance(appCtx),
             canDrawOverlays = Settings.canDrawOverlays(appCtx)
         )
-        Log.i(TAG, "XM4 LE ACL connected -> action=$action autoPrime=$autoPrime")
+        Log.i(TAG, "XM4 LE ACL connected -> action=$action")
         when (action) {
             ColdAction.ALREADY_LOCKED -> cancelPromptNotification(appCtx)
             ColdAction.START_SERVICE_NOW -> {
                 cancelPromptNotification(appCtx)
-                startKeeperService(appCtx, pendingConnect = true, autoPrime = autoPrime)
+                startKeeperService(appCtx, pendingConnect = true)
             }
             ColdAction.LAUNCH_ARM_ACTIVITY -> {
                 cancelPromptNotification(appCtx)
                 val launched = runCatching {
-                    appCtx.startActivity(armActivityIntent(appCtx, autoPrime = autoPrime))
+                    appCtx.startActivity(armActivityIntent(appCtx))
                     true
                 }.getOrElse {
                     Log.w(TAG, "Background arm activity launch failed: ${it.javaClass.simpleName}")
@@ -342,6 +248,12 @@ internal object Xm4LowLatency {
             }
             ColdAction.POST_NOTIFICATION -> postPromptNotification(appCtx)
         }
+        // Give the foreground service time to start before retrying a saved preference.
+        mainHandler.postDelayed({
+            if (isKeeperProcessRunning(appCtx)) {
+                ShizukuCodec.refreshLiveCodecAsync(appCtx, applySavedIfNeeded = true)
+            }
+        }, 1000L)
     }
 
     /** Called from EarbudLinkReceiver when an XM4 LE Audio bud disconnects via ACL. */
@@ -355,26 +267,18 @@ internal object Xm4LowLatency {
         }, 1200L)
     }
 
-    internal fun startKeeperService(
-        context: Context,
-        pendingConnect: Boolean,
-        autoPrime: Boolean = false,
-        skipAutoPrime: Boolean = false
-    ) {
+    internal fun startKeeperService(context: Context, pendingConnect: Boolean) {
         cancelPromptNotification(context)
         val intent = Intent(context, Xm4LowLatencyService::class.java)
             .setAction(ACTION_KEEP)
             .putExtra(EXTRA_PENDING_CONNECT, pendingConnect)
-            .putExtra(EXTRA_AUTO_PRIME, autoPrime)
-            .putExtra(EXTRA_SKIP_AUTO_PRIME, skipAutoPrime)
-            .putExtra(EXTRA_LEFT_FIRST, isLeftFirstEnabled(context))
+            .putExtra(EXTRA_CODEC_75MS, ShizukuCodec.is75msPreferred(context))
         runCatching { context.startForegroundService(intent) }
             .onFailure { Log.w(TAG, "startForegroundService failed: ${it.javaClass.simpleName}") }
     }
 
-    internal fun armActivityIntent(context: Context, autoPrime: Boolean = false): Intent =
+    internal fun armActivityIntent(context: Context): Intent =
         Intent(context, Xm4LowLatencyArmActivity::class.java)
-            .putExtra(EXTRA_AUTO_PRIME, autoPrime)
             .addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_NO_ANIMATION or
@@ -400,14 +304,24 @@ internal object Xm4LowLatency {
             ?: ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE
     }
 
-    internal fun buildKeepNotification(context: Context, confirmingRelease: Boolean = false): Notification {
+    internal fun buildKeepNotification(
+        context: Context, codec75ms: Boolean, confirmingRelease: Boolean = false
+    ): Notification {
         val nm = context.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_KEEP, "XM4 LE 오디오 안정화", NotificationManager.IMPORTANCE_MIN).apply {
                 setShowBadge(false)
-                description = "WF-1000XM4 LE 오디오를 10ms 저지연 모드로 유지합니다."
+                description = "WF-1000XM4 LE 오디오를 저지연 모드로 유지합니다."
             }
         )
+        if (codec75ms) {
+            return Notification.Builder(context, CHANNEL_KEEP)
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setContentTitle("WF-1000XM4 저지연 유지 중")
+                .setContentText("7.5ms 설정 사용 중 · 연결 해제 시 자동 종료")
+                .setOngoing(true)
+                .build()
+        }
         if (confirmingRelease) {
             val cancelIntent = PendingIntent.getService(
                 context,
@@ -418,7 +332,7 @@ internal object Xm4LowLatency {
             val confirmIntent = PendingIntent.getService(
                 context,
                 4,
-                Intent(context, Xm4LowLatencyService::class.java).setAction(ACTION_RELEASE),
+                Intent(context, Xm4LowLatencyService::class.java).setAction(ACTION_CONFIRM_RELEASE),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             return Notification.Builder(context, CHANNEL_KEEP)
@@ -439,7 +353,7 @@ internal object Xm4LowLatency {
         return Notification.Builder(context, CHANNEL_KEEP)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("WF-1000XM4 저지연 유지 중")
-            .setContentText("10ms 모드 · 연결 해제 시 자동 종료")
+            .setContentText("LE 오디오 연결 해제 시 자동 종료")
             .setOngoing(true)
             .addAction(Notification.Action.Builder(null, "해제", requestReleaseIntent).build())
             .build()
@@ -461,7 +375,7 @@ internal object Xm4LowLatency {
         val notif = Notification.Builder(context, CHANNEL_PROMPT)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("WF-1000XM4 LE 오디오 안정화")
-            .setContentText("탭하여 10ms 저지연(음질 왜곡 방지) 적용")
+            .setContentText("탭하여 저지연 모드 시작")
             .setAutoCancel(true)
             .setContentIntent(armPending)
             .build()
@@ -507,11 +421,10 @@ class Xm4LowLatencyArmActivity : Activity() {
             finishSilently()
             return
         }
-        val autoPrime = intent?.getBooleanExtra(Xm4LowLatency.EXTRA_AUTO_PRIME, false) == true
         // Let ActivityManager deliver IMPORTANCE_FOREGROUND (100) to LeAudioService first,
         // then start the FGS (125) so UID never crosses back above cutpoint 200.
         handler.postDelayed({
-            Xm4LowLatency.startKeeperService(applicationContext, pendingConnect = true, autoPrime = autoPrime)
+            Xm4LowLatency.startKeeperService(applicationContext, pendingConnect = true)
             handler.postDelayed({ finishSilently() }, 120L)
         }, 220L)
     }
@@ -552,10 +465,7 @@ class Xm4LowLatencyService : Service() {
     private var disconnectedSinceMs: Long = 0L
     private var graceMs: Long = Xm4LowLatency.graceWindowMs(false)
     private var stopping = false
-    @Volatile private var autoPrimeEnabled = false
-    @Volatile private var leftFirstEnabled = true
-    @Volatile private var primedThisSession = false
-    @Volatile private var priming = false
+    private var codec75ms = false
     private var confirmingRelease = false
 
     private val cancelReleaseTask = Runnable {
@@ -569,8 +479,7 @@ class Xm4LowLatencyService : Service() {
             if (stopping) return
             evaluate()
             if (!stopping) {
-                val waitingForAutoPrime = autoPrimeEnabled && !primedThisSession
-                handler.postDelayed(this, if (waitingForAutoPrime) 700L else 5000L)
+                handler.postDelayed(this, 5000L)
             }
         }
     }
@@ -603,9 +512,10 @@ class Xm4LowLatencyService : Service() {
     @SuppressLint("MissingPermission")
     override fun onCreate() {
         super.onCreate()
+        codec75ms = ShizukuCodec.is75msPreferred(this)
         startForeground(
             Xm4LowLatency.NOTIF_KEEP_ID,
-            Xm4LowLatency.buildKeepNotification(this),
+            Xm4LowLatency.buildKeepNotification(this, codec75ms),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
         )
         isRunning = true
@@ -628,7 +538,7 @@ class Xm4LowLatencyService : Service() {
         handler.removeCallbacks(cancelReleaseTask)
         runCatching {
             getSystemService(NotificationManager::class.java)
-                ?.notify(Xm4LowLatency.NOTIF_KEEP_ID, Xm4LowLatency.buildKeepNotification(this, confirm))
+                ?.notify(Xm4LowLatency.NOTIF_KEEP_ID, Xm4LowLatency.buildKeepNotification(this, codec75ms, confirm))
         }
         if (confirm) {
             handler.postDelayed(cancelReleaseTask, Xm4LowLatency.RELEASE_CONFIRM_TIMEOUT_MS)
@@ -637,18 +547,11 @@ class Xm4LowLatencyService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            Xm4LowLatency.ACTION_UPDATE_PREFS -> {
-                leftFirstEnabled = intent.getBooleanExtra(
-                    Xm4LowLatency.EXTRA_LEFT_FIRST,
-                    Xm4LowLatency.isLeftFirstEnabled(this)
-                )
-                if (!leftFirstEnabled) autoPrimeEnabled = false
-                return START_NOT_STICKY
-            }
+            Xm4LowLatency.ACTION_CONFIRM_RELEASE,
             Xm4LowLatency.ACTION_REQUEST_RELEASE,
             Xm4LowLatency.ACTION_CANCEL_RELEASE,
             Xm4LowLatency.ACTION_RELEASE -> {
-                when (Xm4LowLatency.nextReleaseStep(intent.action)) {
+                when (Xm4LowLatency.nextReleaseStep(intent.action, codec75ms)) {
                     Xm4LowLatency.ReleaseStep.ASK_CONFIRM -> setConfirmingRelease(true)
                     Xm4LowLatency.ReleaseStep.KEEP_NORMAL -> setConfirmingRelease(false)
                     Xm4LowLatency.ReleaseStep.RELEASE_NOW -> stopAndExit("manual_release")
@@ -656,70 +559,22 @@ class Xm4LowLatencyService : Service() {
                 return START_NOT_STICKY
             }
         }
-        leftFirstEnabled = intent?.getBooleanExtra(
-            Xm4LowLatency.EXTRA_LEFT_FIRST,
-            Xm4LowLatency.isLeftFirstEnabled(this)
-        ) ?: Xm4LowLatency.isLeftFirstEnabled(this)
-        val skipAutoPrime = intent?.getBooleanExtra(Xm4LowLatency.EXTRA_SKIP_AUTO_PRIME, false) == true
-        val reqAutoPrime = intent?.getBooleanExtra(Xm4LowLatency.EXTRA_AUTO_PRIME, false) == true
-        if (skipAutoPrime || !leftFirstEnabled) {
-            autoPrimeEnabled = false
-            if (skipAutoPrime) primedThisSession = true
-        } else if (reqAutoPrime && !primedThisSession) {
-            autoPrimeEnabled = true
+        // SharedPreferences is cached per process. Use the main process's current value.
+        val preferred = intent?.getBooleanExtra(Xm4LowLatency.EXTRA_CODEC_75MS, codec75ms) ?: codec75ms
+        if (preferred != codec75ms) {
+            codec75ms = preferred
+            setConfirmingRelease(false)
         }
         val pending = intent?.getBooleanExtra(Xm4LowLatency.EXTRA_PENDING_CONNECT, false) == true
         graceMs = Xm4LowLatency.graceWindowMs(pending)
         disconnectedSinceMs = 0L
         handler.removeCallbacks(checkTask)
-        handler.postDelayed(checkTask, if (autoPrimeEnabled && !primedThisSession) 600L else 2000L)
+        handler.postDelayed(checkTask, 2000L)
         return START_NOT_STICKY
     }
 
-    @SuppressLint("MissingPermission")
-    private fun maybeAutoPrime(proxy: BluetoothLeAudio?) {
-        if (Build.VERSION.SDK_INT < 37 || proxy == null || priming || !autoPrimeEnabled || primedThisSession) return
-        val adapter = btAdapter ?: return
-        val resolved = BluetoothBridge.resolvedXm4LeBuds(adapter, this)
-        val budL = resolved.firstOrNull { it.first == "L" }?.second ?: return
-        val budR = resolved.firstOrNull { it.first == "R" }?.second ?: return
-        val buds = listOf(budL, budR)
-        val lUp = runCatching { proxy.getConnectionState(budL) == BluetoothProfile.STATE_CONNECTED }.getOrDefault(false)
-        val rUp = runCatching { proxy.getConnectionState(budR) == BluetoothProfile.STATE_CONNECTED }.getOrDefault(false)
-        val routed = runCatching { Xm4Live.routed(this, buds) }.getOrDefault(false)
-        if (!Xm4LowLatency.shouldAutoPrimeXm4Left(
-                Build.VERSION.SDK_INT,
-                autoPrimeEnabled && leftFirstEnabled,
-                primedThisSession,
-                lUp,
-                rUp,
-                routed,
-                false
-            )
-        ) {
-            return
-        }
-        priming = true
-        primedThisSession = true
-        autoPrimeEnabled = false
-        Thread({
-            try {
-                val ok = BluetoothBridge.primeXm4AutoConnect(applicationContext, proxy)
-                Log.i(TAG, "XM4 OS auto-connect L-first prime -> $ok")
-            } finally {
-                priming = false
-                handler.post {
-                    if (!stopping) {
-                        disconnectedSinceMs = 0L
-                        evaluate()
-                    }
-                }
-            }
-        }, "SonyLight-XM4AutoPrime").start()
-    }
-
     private fun evaluate() {
-        if (stopping || priming) return
+        if (stopping) return
         val btEnabled = btAdapter?.isEnabled == true
         val xm4Connected = btEnabled && Xm4LowLatency.isXm4LeConnected(this, leProxy)
         val xm6Connected = btEnabled && !xm4Connected && Xm4LowLatency.isXm6LeConnected(this, leProxy)
@@ -727,13 +582,8 @@ class Xm4LowLatencyService : Service() {
         if (xm4Connected) {
             disconnectedSinceMs = 0L
             graceMs = Xm4LowLatency.graceWindowMs(false)
-            maybeAutoPrime(leProxy)
         } else {
             if (disconnectedSinceMs == 0L) disconnectedSinceMs = now
-            // If XM4 stayed disconnected long enough outside our own prime, allow the next reconnect to auto-prime.
-            if (now - disconnectedSinceMs >= 3_000L) {
-                primedThisSession = false
-            }
         }
         val elapsed = if (disconnectedSinceMs == 0L) 0L else now - disconnectedSinceMs
         val reason = Xm4LowLatency.releaseReason(btEnabled, xm4Connected, xm6Connected, elapsed, graceMs)

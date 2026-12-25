@@ -34,26 +34,27 @@ class ShizukuCodecTest {
     }
 
     @Test
-    fun high_reliability_requires_a_successful_reset_only_for_75ms() {
+    fun enabling75msRequiresKeeperButResetCanRecoverWithoutIt() {
         val ready = ShizukuCodec.Snapshot(
             supported = true, installed = true, userEnabled = true,
-            binderAlive = true, permissionGranted = true, xm4Codec75ms = true
+            binderAlive = true, permissionGranted = true
         )
-        val unavailable = listOf(
-            ready.copy(userEnabled = false),
-            ready.copy(binderAlive = false),
-            ready.copy(permissionGranted = false)
+        assertFalse(ready.canWriteCodec(enable75ms = true, keeperRunning = false))
+        assertTrue(ready.canWriteCodec(enable75ms = true, keeperRunning = true))
+        assertTrue(ready.canWriteCodec(enable75ms = false, keeperRunning = false))
+    }
+
+    @Test
+    fun losingShizukuBlocksBothCodecWritesEvenWithKeeper() {
+        val ready = ShizukuCodec.Snapshot(
+            supported = true, installed = true, userEnabled = true,
+            binderAlive = true, permissionGranted = true
         )
-        for (state in unavailable) {
-            assertFalse(state.canSwitchToHighReliability { error("unexpected privileged request") })
-            assertTrue(state.copy(xm4Codec75ms = false).canSwitchToHighReliability {
-                error("ordinary profiles must work without Shizuku")
-            })
+        for (state in listOf(ready.copy(binderAlive = false), ready.copy(userEnabled = false),
+            ready.copy(permissionGranted = false))) {
+            assertFalse(state.canWriteCodec(enable75ms = true, keeperRunning = true))
+            assertFalse(state.canWriteCodec(enable75ms = false, keeperRunning = true))
         }
-        assertFalse(ready.canSwitchToHighReliability { false })
-        assertFalse(ready.copy(xm4Codec75ms = false, xm4Live75ms = true)
-            .canSwitchToHighReliability { false })
-        assertTrue(ready.canSwitchToHighReliability { true })
     }
 
     @Test

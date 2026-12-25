@@ -19,7 +19,7 @@
         android:allowBackup="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
-        <!-- Isolated low-memory process to keep WF-1000XM4 LE Audio in 10ms (BN=1) mode. -->
+        <!-- Keep the XM4 LE Audio game context active for both 10 ms and 7.5 ms LC3. -->
         <service
             android:name=".Xm4LowLatencyService"
             android:process=":le_keep"

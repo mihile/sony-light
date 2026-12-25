@@ -23,11 +23,11 @@ If voices sound doubled or distorted after playback resumes, try **7.5 ms LC3 wi
 
 1. Connect the XM4 over LE Audio and start Shizuku on the phone.
 2. In Sony Light, open **App settings → Use Shizuku** (`앱 설정 → Shizuku 사용`) and grant access.
-3. Open **Connection → 7.5 ms codec** (`연결 → 7.5ms 왜곡 방지 코덱`). Turn it on to select Low Latency and request **48 kHz, 90 bytes per ear per frame, 192 kbps stereo**.
+3. Open **Connection → 7.5 ms codec** (`연결 → 7.5ms 왜곡 방지 코덱`). Turn it on to request **48 kHz, 90 bytes per ear per frame, 192 kbps stereo**.
 
 The switch requires Android 13+, a running Shizuku service and permission. To restore the default codec, **turn off the 7.5 ms switch before disabling Shizuku**. Disabling Shizuku alone leaves the phone’s codec preference in place.
 
-> **Keep Low Latency enabled.** An earlier 7.5 ms test with High Reliability produced severe distortion in both ears. Sony Light now checks that it can clear the 7.5 ms preference before switching profiles.
+**Low Latency runs automatically** for the XM4, even without Shizuku. If Android prompts you to start it, tap the notification. High Reliability caused severe distortion in both ears in an earlier 7.5 ms test. Sony Light keeps the low-latency service active while the option is on and no longer disconnects a working earbud to force a particular connection order.
 
 [Listening comparison, earlier measurements and verification steps](docs/wf1000xm4-lc3-75ms-20261225.md)
 
