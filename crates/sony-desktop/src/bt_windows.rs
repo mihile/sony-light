@@ -22,10 +22,13 @@ mod win_bt {
         GattDeviceService, GattValueChangedEventArgs, GattWriteOption,
     };
     use windows::Devices::Bluetooth::{
-        BluetoothCacheMode, BluetoothConnectionStatus, BluetoothDevice,
+        BluetoothAddressType, BluetoothCacheMode, BluetoothConnectionStatus, BluetoothDevice,
         BluetoothLEDevice,
     };
-    use windows::Devices::Enumeration::DeviceInformation;
+    use windows::Devices::Enumeration::{
+        DeviceInformation, DeviceInformationCustomPairing, DevicePairingKinds,
+        DevicePairingRequestedEventArgs, DevicePairingResultStatus,
+    };
     use windows::Foundation::TypedEventHandler;
     use windows::Storage::Streams::{DataReader, DataWriter};
     use windows::Win32::Devices::Bluetooth::{
@@ -1131,6 +1134,23 @@ mod win_bt {
         })
     }
 
+    pub fn any_bud_connected(lea_buds: &[(String, String)]) -> bool {
+        init_com_mta();
+        lea_buds.iter().any(|(_, mac)| {
+            parse_mac_u64(mac)
+                .ok()
+                .and_then(|addr| BluetoothLEDevice::FromBluetoothAddressAsync(addr).ok())
+                .and_then(|op| op.get().ok())
+                .map(|dev| {
+                    let ok =
+                        dev.ConnectionStatus().ok() == Some(BluetoothConnectionStatus::Connected);
+                    let _ = dev.Close();
+                    ok
+                })
+                .unwrap_or(false)
+        })
+    }
+
     pub fn disconnect_classic_acl(mac: &str) -> Result<(), String> {
         let addr = parse_mac_u64(mac)?;
         unsafe {
@@ -1426,6 +1446,105 @@ mod win_bt {
 
     /// Programmatically reconnect Windows LE Audio buds (`_L` and `_R`) in parallel
     /// after closing a Classic RFCOMM burst, with zero Windows Settings interaction.
+    pub fn xm4_le_buds() -> Vec<(String, String)> {
+        list_ble_devices()
+            .into_iter()
+            .filter(|dev| {
+                dev.name.to_ascii_lowercase().contains("(le audio)")
+                    && normalize_sony_name(&dev.name).eq_ignore_ascii_case("WF-1000XM4")
+            })
+            .map(|dev| (dev.name, dev.mac))
+            .collect()
+    }
+
+    pub fn xm4_buds_match_macs(buds: &[(String, String)], r_mac: &str, l_mac: &str) -> bool {
+        let has = |target: &str| buds.iter().any(|(_, m)| m.eq_ignore_ascii_case(target));
+        has(r_mac) && has(l_mac)
+    }
+
+    fn pair_single_le_bud(mac: &str, label: &str) -> bool {
+        init_com_mta();
+        let Ok(addr) = parse_mac_u64(mac) else {
+            return false;
+        };
+        for attempt in 0..2 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(1200));
+            }
+            let dev = BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(
+                addr,
+                BluetoothAddressType::Random,
+            )
+            .and_then(|op| op.get())
+            .or_else(|_| {
+                BluetoothLEDevice::FromBluetoothAddressAsync(addr).and_then(|op| op.get())
+            });
+            let Ok(dev) = dev else {
+                log::warn!("WinRT XM4 pair {label} ({mac}) attempt {attempt}: FromAddress failed");
+                continue;
+            };
+            let result = (|| -> windows::core::Result<bool> {
+                let info = dev.DeviceInformation()?;
+                let pairing = info.Pairing()?;
+                if pairing.IsPaired()? {
+                    return Ok(true);
+                }
+                let custom = pairing.Custom()?;
+                let handler = TypedEventHandler::<
+                    DeviceInformationCustomPairing,
+                    DevicePairingRequestedEventArgs,
+                >::new(|_sender, args| {
+                    if let Some(a) = args.as_ref() {
+                        let _ = a.Accept();
+                    }
+                    Ok(())
+                });
+                let token = custom.PairingRequested(&handler)?;
+                let status = custom
+                    .PairAsync(DevicePairingKinds::ConfirmOnly)?
+                    .get()?
+                    .Status()?;
+                let _ = custom.RemovePairingRequested(token);
+                log::info!("WinRT XM4 pair {label} ({mac}) attempt {attempt}: status={status:?}");
+                Ok(matches!(
+                    status,
+                    DevicePairingResultStatus::Paired | DevicePairingResultStatus::AlreadyPaired
+                ))
+            })();
+            let _ = dev.Close();
+            if matches!(result, Ok(true)) {
+                return true;
+            }
+            if let Err(e) = result {
+                log::warn!("WinRT XM4 pair {label} ({mac}) attempt {attempt}: {e}");
+            }
+        }
+        false
+    }
+
+    /// Auto-pair both WF-1000XM4 LE Audio buds (`_R` first, then `_L`) over WinRT after `4C 00 02`.
+    pub fn pair_xm4_le_buds(r_mac: &str, l_mac: &str) -> bool {
+        // Give the earbuds a short moment to start AD Flag 0x06 + CSIP RSI advertising.
+        thread::sleep(Duration::from_millis(1200));
+        let ok_r = pair_single_le_bud(r_mac, "_R");
+        if !ok_r {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(700));
+        let ok_l = pair_single_le_bud(l_mac, "_L");
+        log::info!("WinRT XM4 auto-pair R={r_mac}({ok_r}) L={l_mac}({ok_l})");
+        ok_r && ok_l
+    }
+
+    pub fn open_bluetooth_settings() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:bluetooth"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+
     pub fn restore_le_audio_buds(lea_buds: &[(String, String)]) -> bool {
         let mut pending: Vec<String> = lea_buds.iter().map(|(_, mac)| mac.clone()).collect();
         for attempt in 0..2 {
@@ -1501,7 +1620,10 @@ pub type SharedEguiCtx = Arc<Mutex<Option<egui::Context>>>;
 pub struct WindowsBackend {
     devices: Vec<BluetoothDeviceEntry>,
     refreshing: bool,
-    refresh_rx: Option<Receiver<Vec<BluetoothDeviceEntry>>>,
+    refresh_rx: Option<Receiver<(Vec<BluetoothDeviceEntry>, bool)>>,
+    xm4_pair_ready: bool,
+    setting_up_xm4: bool,
+    show_pairing: bool,
     state: Arc<DeviceState>,
     connecting: bool,
     last_error: Option<String>,
@@ -1531,6 +1653,12 @@ impl WindowsBackend {
             devices: Vec::new(),
             refreshing: false,
             refresh_rx: None,
+            #[cfg(windows)]
+            xm4_pair_ready: win_bt::xm4_le_buds().len() == 2,
+            #[cfg(not(windows))]
+            xm4_pair_ready: false,
+            setting_up_xm4: false,
+            show_pairing: false,
             state: Arc::default(),
             connecting: false,
             last_error: None,
@@ -2208,17 +2336,94 @@ fn wait_cancelable(cmd_rx: &Receiver<WorkerCmd>, dur: Duration) -> bool {
     true
 }
 
-/// Toggle XM4 firmware LE Audio mode (`48 0C`) and handle confirmation alerts.
-/// Returns `Ok(true)` if the headset disconnected after the write and needs reboot wait,
-/// `Ok(false)` if already in the desired mode or confirmed inline, or `Err(msg)`.
+/// Cleanly hand off WF-1000XM4 from Windows LE Audio to Classic A2DP before opening RFCOMM.
+/// Opening Classic RFCOMM directly while LE Audio is still active causes XM4 2.3.1 to drop both
+/// links simultaneously and announce "Bluetooth pairing".
 #[cfg(windows)]
-fn set_xm4_mode_win(
-    classic_mac: &str,
-    device_name: &str,
-    le: bool,
+fn switch_xm4_to_classic_transport(cmd_rx: &Receiver<WorkerCmd>) -> bool {
+    let buds = win_bt::xm4_le_buds();
+    let le_active =
+        win_bt::any_bud_connected(&buds) || crate::win_audio::has_le_audio_endpoint("WF-1000XM4");
+    if le_active {
+        let res = crate::win_audio::ks_bt_audio_control("WF-1000XM4", true, false);
+        log::info!("XM4 Classic switch: KS disconnect LE Audio -> {res:?}");
+        for _ in 0..16 {
+            if !wait_cancelable(cmd_rx, Duration::from_millis(150)) {
+                return false;
+            }
+            if !crate::win_audio::has_le_audio_endpoint("WF-1000XM4")
+                && !win_bt::any_bud_connected(&buds)
+            {
+                break;
+            }
+        }
+    }
+    if !crate::win_audio::has_classic_audio_endpoint("WF-1000XM4") {
+        let res = crate::win_audio::ks_bt_audio_control("WF-1000XM4", false, true);
+        log::info!("XM4 Classic switch: KS reconnect Classic -> {res:?}");
+        for _ in 0..24 {
+            if !wait_cancelable(cmd_rx, Duration::from_millis(200)) {
+                return false;
+            }
+            if crate::win_audio::has_classic_audio_endpoint("WF-1000XM4") {
+                log::info!("XM4 Classic switch: Classic endpoint active");
+                break;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(windows)]
+fn prepare_xm4_for_le_audio_win(
+    sock: &win_bt::RfcommSocket,
+    session: &mut MdrSession,
     cmd_rx: &Receiver<WorkerCmd>,
 ) -> Result<Option<bool>, String> {
-    let mut opened = None;
+    let actions = sony_mdr_core::v2::xm4_le_prep_actions(&session.state);
+    if actions.is_empty() {
+        return Ok(Some(false));
+    }
+    log::info!("XM4 Windows LE Audio prep: {} action(s)", actions.len());
+    for action in actions {
+        let packets = session.apply_action(action);
+        for packet in packets {
+            if sock.send_all(&packet).is_err() {
+                return Ok(Some(true));
+            }
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            match cmd_rx.try_recv() {
+                Ok(WorkerCmd::Disconnect) | Err(mpsc::TryRecvError::Disconnected) => {
+                    return Ok(None);
+                }
+                _ => {}
+            }
+            let replies = match sock.recv_bytes(40) {
+                Ok(Some(bytes)) => session.on_bytes_received(&bytes),
+                Ok(None) => session.poll_timeout(),
+                Err(_) => return Ok(Some(true)),
+            };
+            for packet in replies {
+                if sock.send_all(&packet).is_err() {
+                    return Ok(Some(true));
+                }
+            }
+            if session.is_idle() && !session.has_pending_mp_prompt() {
+                break;
+            }
+        }
+    }
+    Ok(Some(false))
+}
+
+#[cfg(windows)]
+fn open_xm4_classic_session_win(
+    classic_mac: &str,
+    device_name: &str,
+    cmd_rx: &Receiver<WorkerCmd>,
+) -> Result<Option<(win_bt::RfcommSocket, MdrSession)>, String> {
     for attempt in 0..4 {
         if attempt > 0 && !wait_cancelable(cmd_rx, Duration::from_millis(1900)) {
             return Ok(None);
@@ -2229,8 +2434,7 @@ fn set_xm4_mode_win(
                     && s.state.le_audio.is_some()
                     && s.state.battery.has_live_pair() =>
             {
-                opened = Some((sock, s));
-                break;
+                return Ok(Some((sock, s)));
             }
             Ok((sock, s)) => {
                 log::warn!(
@@ -2246,10 +2450,92 @@ fn set_xm4_mode_win(
             }
         }
     }
-    let (sock, mut session) = opened.ok_or_else(|| {
+    Err(
         "양쪽 이어버드를 확인하지 못했습니다. 다른 기기의 연결을 잠시 끊고 다시 시도하세요."
-            .to_string()
-    })?;
+            .to_string(),
+    )
+}
+
+#[cfg(windows)]
+fn ensure_xm4_le_prepped_win(
+    classic_mac: &str,
+    device_name: &str,
+    mut sock: win_bt::RfcommSocket,
+    mut session: MdrSession,
+    cmd_rx: &Receiver<WorkerCmd>,
+) -> Result<Option<(win_bt::RfcommSocket, MdrSession)>, String> {
+    match prepare_xm4_for_le_audio_win(&sock, &mut session, cmd_rx)? {
+        None => Ok(None),
+        Some(true) => {
+            log::info!("XM4 rebooted Classic after Windows LE Audio prep; reconnecting RFCOMM");
+            drop(sock);
+            if !wait_cancelable(cmd_rx, Duration::from_millis(3800)) {
+                return Ok(None);
+            }
+            let Some(reopened) =
+                open_xm4_classic_session_win(classic_mac, device_name, cmd_rx)?
+            else {
+                return Ok(None);
+            };
+            sock = reopened.0;
+            session = reopened.1;
+            Ok(Some((sock, session)))
+        }
+        Some(false) => Ok(Some((sock, session))),
+    }
+}
+
+#[cfg(windows)]
+fn start_xm4_le_pairing_win(
+    sock: &win_bt::RfcommSocket,
+    mut session: MdrSession,
+    cmd_rx: &Receiver<WorkerCmd>,
+) -> Result<Option<()>, String> {
+    let packets = session.apply_action(DeviceAction::StartLeAudioPairing);
+    if session.state.le_audio_pending != Some(true) {
+        return Err("이어버드에서 LE 오디오 페어링 모드를 시작할 수 없습니다.".into());
+    }
+    for packet in packets {
+        sock.send_all(&packet)?;
+    }
+    let start = Instant::now();
+    let mut confirmed_at: Option<Instant> = None;
+    while start.elapsed() < Duration::from_secs(12) {
+        match cmd_rx.try_recv() {
+            Ok(WorkerCmd::Disconnect) | Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+            _ => {}
+        }
+        let replies = match sock.recv_bytes(40) {
+            Ok(Some(bytes)) => session.on_bytes_received(&bytes),
+            Ok(None) => session.poll_timeout(),
+            // Expected Classic RFCOMM disconnect ~1s after 4D 00 00.
+            Err(_) => return Ok(Some(())),
+        };
+        for packet in replies {
+            if sock.send_all(&packet).is_err() {
+                return Ok(Some(()));
+            }
+        }
+        if session.state.le_audio_pending.is_none() && !session.state.le_audio_failed {
+            let done_at = *confirmed_at.get_or_insert_with(Instant::now);
+            if done_at.elapsed() >= Duration::from_secs(3) {
+                return Ok(Some(()));
+            }
+        }
+    }
+    if confirmed_at.is_some() {
+        return Ok(Some(()));
+    }
+    Err("이어버드가 LE 오디오 페어링 모드로 전환되지 않았습니다.".into())
+}
+
+#[cfg(windows)]
+fn set_xm4_mode_on_session_win(
+    sock: &win_bt::RfcommSocket,
+    mut session: MdrSession,
+    le: bool,
+    cmd_rx: &Receiver<WorkerCmd>,
+) -> Result<Option<bool>, String> {
     log::info!("XM4 Windows mode {:?} -> {le}", session.state.le_audio);
     if session.state.le_audio == Some(le) {
         return Ok(Some(false));
@@ -2291,6 +2577,32 @@ fn set_xm4_mode_win(
         }
     }
     Err("LE 오디오 설정 변경 응답 시간이 초과되었습니다.".into())
+}
+
+/// Toggle XM4 firmware LE Audio mode (`48 0C`) and handle confirmation alerts.
+/// Returns `Ok(true)` if the headset disconnected after the write and needs reboot wait,
+/// `Ok(false)` if already in the desired mode or confirmed inline, or `Err(msg)`.
+#[cfg(windows)]
+fn set_xm4_mode_win(
+    classic_mac: &str,
+    device_name: &str,
+    le: bool,
+    cmd_rx: &Receiver<WorkerCmd>,
+) -> Result<Option<bool>, String> {
+    let Some((sock, session)) =
+        open_xm4_classic_session_win(classic_mac, device_name, cmd_rx)?
+    else {
+        return Ok(None);
+    };
+    let (sock, session) = if le {
+        match ensure_xm4_le_prepped_win(classic_mac, device_name, sock, session, cmd_rx)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        }
+    } else {
+        (sock, session)
+    };
+    set_xm4_mode_on_session_win(&sock, session, le, cmd_rx)
 }
 
 #[cfg(windows)]
@@ -2832,7 +3144,19 @@ impl WindowsBackend {
     }
 
     fn start_connection(&mut self, device: BluetoothDeviceEntry, route: sony_ui::AudioRoute) {
+        log::info!(
+            "Windows start_connection: name={:?} mac={} is_ble={} route={:?} xm4_pair_ready={}",
+            device.name,
+            device.mac,
+            device.is_ble,
+            route,
+            self.xm4_pair_ready
+        );
         self.disconnect();
+        let is_xm4 = win_bt::normalize_sony_name(&device.name).eq_ignore_ascii_case("WF-1000XM4");
+        self.setting_up_xm4 = is_xm4
+            && (route == sony_ui::AudioRoute::LePairing
+                || (route == sony_ui::AudioRoute::Lc3 && self.xm4_needs_pairing()));
         self.connecting = true;
         self.last_error = None;
 
@@ -2852,6 +3176,10 @@ impl WindowsBackend {
                 if route == sony_ui::AudioRoute::DisableLe
                     && win_bt::normalize_sony_name(&name).eq_ignore_ascii_case("WF-1000XM4")
                 {
+                    if !switch_xm4_to_classic_transport(&cmd_rx) {
+                        evt_tx.disconnect(None);
+                        return;
+                    }
                     let needs_wait = match set_xm4_mode_win(&mac, &name, false, &cmd_rx) {
                         Ok(Some(v)) => v,
                         Ok(None) => {
@@ -2892,20 +3220,15 @@ impl WindowsBackend {
                     }
                     route = sony_ui::AudioRoute::Classic;
                 }
-                if route == sony_ui::AudioRoute::Lc3 {
-                    let buds: Vec<_> = win_bt::list_ble_devices().into_iter()
-                        .filter(|dev| dev.name.to_ascii_lowercase().contains("(le audio)")
-                            && win_bt::normalize_sony_name(&dev.name).eq_ignore_ascii_case("WF-1000XM4"))
-                        .map(|dev| (dev.name, dev.mac)).collect();
-                    if buds.len() != 2 {
-                        evt_tx.disconnect(Some("블루투스 설정에서 WF-1000XM4(LE Audio) 양쪽을 등록해 주세요.".into()));
+                if route == sony_ui::AudioRoute::LePairing
+                    && win_bt::normalize_sony_name(&name).eq_ignore_ascii_case("WF-1000XM4")
+                {
+                    if !switch_xm4_to_classic_transport(&cmd_rx) {
+                        evt_tx.disconnect(None);
                         return;
                     }
-                    let already_le = win_bt::are_all_buds_connected(&buds)
-                        && crate::win_audio::has_le_audio_endpoint("WF-1000XM4");
-                    if !already_le {
-                        // Ensure firmware LE Audio flag (`47 0C`) is actually ON before dropping Classic.
-                        let needs_wait = match set_xm4_mode_win(&mac, &name, true, &cmd_rx) {
+                    let (sock, session) =
+                        match open_xm4_classic_session_win(&mac, &name, &cmd_rx) {
                             Ok(Some(v)) => v,
                             Ok(None) => {
                                 evt_tx.disconnect(None);
@@ -2916,30 +3239,181 @@ impl WindowsBackend {
                                 return;
                             }
                         };
-                        if needs_wait && !wait_cancelable(&cmd_rx, Duration::from_millis(3300)) {
-                            evt_tx.disconnect(None);
-                            return;
+                    let (sock, session) =
+                        match ensure_xm4_le_prepped_win(&mac, &name, sock, session, &cmd_rx) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => {
+                                evt_tx.disconnect(None);
+                                return;
+                            }
+                            Err(e) => {
+                                evt_tx.disconnect(Some(e));
+                                return;
+                            }
+                        };
+                    let res = start_xm4_le_pairing_win(&sock, session, &cmd_rx);
+                    drop(sock);
+                    match res {
+                        Ok(Some(())) | Ok(None) => evt_tx.disconnect(None),
+                        Err(e) => evt_tx.disconnect(Some(e)),
+                    }
+                    return;
+                }
+                if route == sony_ui::AudioRoute::Lc3 {
+                    let mut buds = win_bt::xm4_le_buds();
+                    let all_up = win_bt::are_all_buds_connected(&buds);
+                    let has_ep = crate::win_audio::has_le_audio_endpoint("WF-1000XM4");
+                    let already_le = buds.len() == 2 && all_up && has_ep;
+                    log::info!(
+                        "XM4 Lc3 route: buds={:?} all_up={all_up} has_ep={has_ep} already_le={already_le}",
+                        buds
+                    );
+                    if !already_le {
+                        // Open Classic MDR to verify live R/L LE MACs, disable DSEE/Multipoint,
+                        // and either enable LE Audio or enter LE Audio pairing + auto-pair.
+                        let (sock, session) =
+                            match open_xm4_classic_session_win(&mac, &name, &cmd_rx) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => {
+                                    evt_tx.disconnect(None);
+                                    return;
+                                }
+                                Err(e) => {
+                                    evt_tx.disconnect(Some(e));
+                                    return;
+                                }
+                            };
+                        let live_macs = session.state.xm4_le_macs.clone();
+                        let needs_pair = match &live_macs {
+                            Some((r_mac, l_mac)) => !win_bt::xm4_buds_match_macs(&buds, r_mac, l_mac),
+                            None => buds.len() != 2,
+                        };
+                        log::info!(
+                            "XM4 Lc3 handshake: le_audio={:?} live_macs={:?} needs_pair={needs_pair}",
+                            session.state.le_audio,
+                            live_macs
+                        );
+                        let (sock, session) =
+                            match ensure_xm4_le_prepped_win(&mac, &name, sock, session, &cmd_rx) {
+                                Ok(Some(v)) => v,
+                                Ok(None) => {
+                                    evt_tx.disconnect(None);
+                                    return;
+                                }
+                                Err(e) => {
+                                    evt_tx.disconnect(Some(e));
+                                    return;
+                                }
+                            };
+                        if needs_pair {
+                            let pair_res = start_xm4_le_pairing_win(&sock, session, &cmd_rx);
+                            drop(sock);
+                            match pair_res {
+                                Ok(Some(())) => {}
+                                Ok(None) => {
+                                    evt_tx.disconnect(None);
+                                    return;
+                                }
+                                Err(e) => {
+                                    evt_tx.disconnect(Some(e));
+                                    return;
+                                }
+                            }
+                            let auto_paired = live_macs
+                                .as_ref()
+                                .is_some_and(|(r_mac, l_mac)| win_bt::pair_xm4_le_buds(r_mac, l_mac));
+                            if !auto_paired {
+                                // Leave XM4 in LE pairing mode and let UI show the Bluetooth settings guide.
+                                evt_tx.disconnect(None);
+                                return;
+                            }
+                            buds = win_bt::xm4_le_buds();
+                            if let Some((r_mac, l_mac)) = &live_macs {
+                                buds.retain(|(_, m)| {
+                                    m.eq_ignore_ascii_case(r_mac) || m.eq_ignore_ascii_case(l_mac)
+                                });
+                            }
+                            if buds.len() != 2 {
+                                evt_tx.disconnect(None);
+                                return;
+                            }
+                        } else {
+                            if let Some((r_mac, l_mac)) = &live_macs {
+                                buds.retain(|(_, m)| {
+                                    m.eq_ignore_ascii_case(r_mac) || m.eq_ignore_ascii_case(l_mac)
+                                });
+                            }
+                            let needs_wait =
+                                match set_xm4_mode_on_session_win(&sock, session, true, &cmd_rx) {
+                                    Ok(Some(v)) => v,
+                                    Ok(None) => {
+                                        evt_tx.disconnect(None);
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        evt_tx.disconnect(Some(e));
+                                        return;
+                                    }
+                                };
+                            drop(sock);
+                            if needs_wait && !wait_cancelable(&cmd_rx, Duration::from_millis(3300)) {
+                                evt_tx.disconnect(None);
+                                return;
+                            }
                         }
                     }
-                    if win_bt::is_classic_connected(&mac) {
-                        let _ = win_bt::disconnect_classic_acl(&mac);
+                    if crate::win_audio::has_classic_audio_endpoint("WF-1000XM4")
+                        || win_bt::is_classic_connected(&mac)
+                    {
+                        let ks_res =
+                            crate::win_audio::ks_bt_audio_control("WF-1000XM4", false, false);
+                        log::info!("XM4 Lc3 KS disconnect Classic -> {ks_res:?}");
+                        for _ in 0..4 {
+                            if !wait_cancelable(&cmd_rx, Duration::from_millis(150)) {
+                                evt_tx.disconnect(None);
+                                return;
+                            }
+                            if !crate::win_audio::has_classic_audio_endpoint("WF-1000XM4")
+                                && !win_bt::is_classic_connected(&mac)
+                            {
+                                break;
+                            }
+                        }
+                        if win_bt::is_classic_connected(&mac) {
+                            let res = win_bt::disconnect_classic_acl(&mac);
+                            log::info!("XM4 Lc3 disconnect_classic_acl({mac}) -> {res:?}");
+                            if !wait_cancelable(&cmd_rx, Duration::from_millis(250)) {
+                                evt_tx.disconnect(None);
+                                return;
+                            }
+                        }
                     }
-                    if !wait_cancelable(&cmd_rx, Duration::from_millis(500)) {
-                        evt_tx.disconnect(None);
-                        return;
-                    }
-                    if !win_bt::are_all_buds_connected(&buds) {
-                        win_bt::restore_le_audio_buds(&buds);
+                    if !win_bt::are_all_buds_connected(&buds)
+                        || !crate::win_audio::has_le_audio_endpoint("WF-1000XM4")
+                    {
+                        let ks_le =
+                            crate::win_audio::ks_bt_audio_control("WF-1000XM4", true, true);
+                        log::info!("XM4 Lc3 KS reconnect LE Audio -> {ks_le:?}");
+                        if ks_le.is_err() {
+                            let restored = win_bt::restore_le_audio_buds(&buds);
+                            log::info!("XM4 Lc3 restore_le_audio_buds fallback -> {restored}");
+                        }
                     }
                     for tick in 0..48 {
                         if !wait_cancelable(&cmd_rx, Duration::from_millis(250)) {
                             evt_tx.disconnect(None);
                             return;
                         }
-                        if tick == 12 && win_bt::is_classic_connected(&mac) {
-                            let _ = win_bt::disconnect_classic_acl(&mac);
-                            thread::sleep(Duration::from_millis(500));
-                            win_bt::restore_le_audio_buds(&buds);
+                        if tick == 12 {
+                            if win_bt::is_classic_connected(&mac) {
+                                let _ = win_bt::disconnect_classic_acl(&mac);
+                                thread::sleep(Duration::from_millis(250));
+                            }
+                            if !win_bt::are_all_buds_connected(&buds) {
+                                let _ = crate::win_audio::ks_bt_audio_control("WF-1000XM4", true, true);
+                                let restored = win_bt::restore_le_audio_buds(&buds);
+                                log::info!("XM4 Lc3 tick 12 restore_le_audio_buds -> {restored}");
+                            }
                         }
                         if win_bt::are_all_buds_connected(&buds)
                             && crate::win_audio::has_le_audio_endpoint("WF-1000XM4")
@@ -2957,6 +3431,14 @@ impl WindowsBackend {
                     }
                     evt_tx.disconnect(Some("양쪽 LE 오디오 연결을 확인하지 못했습니다. 블루투스 설정에서 연결해 주세요.".into()));
                     return;
+                }
+                if route == sony_ui::AudioRoute::Classic
+                    && win_bt::normalize_sony_name(&name).eq_ignore_ascii_case("WF-1000XM4")
+                {
+                    if !switch_xm4_to_classic_transport(&cmd_rx) {
+                        evt_tx.disconnect(None);
+                        return;
+                    }
                 }
                 let mut codec = crate::win_codec::Monitor::new(&mac, &name);
                 let control_error = 'control: {
@@ -3023,8 +3505,12 @@ impl WindowsBackend {
                         if classic_output.is_some_and(|due| Instant::now() >= due) {
                             attempts += 1;
                             match crate::win_audio::select_endpoint("WF-1000XM4", false) {
-                                Ok(_) => classic_output = None,
+                                Ok(ep) => {
+                                    log::info!("XM4 Classic select_endpoint ok: {ep} (attempts={attempts})");
+                                    classic_output = None;
+                                }
                                 Err(e) if attempts >= 30 => {
+                                    log::warn!("XM4 Classic select_endpoint gave up: {e}");
                                     break 'control Some(e);
                                 }
                                 Err(_) => classic_output = Some(Instant::now() + Duration::from_millis(400)),
@@ -3388,7 +3874,8 @@ impl SonyBackend for WindowsBackend {
             self.refresh_rx = Some(rx);
             thread::spawn(move || {
                 let list = win_bt::list_all_devices();
-                let _ = tx.send(list);
+                let xm4_ready = win_bt::xm4_le_buds().len() == 2;
+                let _ = tx.send((list, xm4_ready));
             });
         }
         #[cfg(not(windows))]
@@ -3419,6 +3906,8 @@ impl SonyBackend for WindowsBackend {
     }
 
     fn disconnect(&mut self) {
+        self.setting_up_xm4 = false;
+        self.show_pairing = false;
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(WorkerCmd::Disconnect);
         }
@@ -3459,8 +3948,9 @@ impl SonyBackend for WindowsBackend {
             changed = true;
         }
         if let Some(rx) = &self.refresh_rx {
-            if let Ok(list) = rx.try_recv() {
+            if let Ok((list, xm4_ready)) = rx.try_recv() {
                 self.devices = list;
+                self.xm4_pair_ready = xm4_ready;
                 #[cfg(windows)]
                 self.observe_music();
                 self.refreshing = false;
@@ -3470,10 +3960,16 @@ impl SonyBackend for WindowsBackend {
         }
         let event = self.evt_rx.as_ref().and_then(sony_ui::DeviceReceiver::take);
         if let Some(sony_ui::DeviceEvent::Updated(snapshot)) = event {
+            if snapshot.le_audio_bridge && snapshot.le_audio == Some(true) {
+                self.xm4_pair_ready = true;
+                self.setting_up_xm4 = false;
+                self.show_pairing = false;
+            }
             self.connecting = false;
             self.state = snapshot;
             changed = true;
         } else if let Some(sony_ui::DeviceEvent::Disconnected(err)) = event {
+            self.show_pairing = std::mem::take(&mut self.setting_up_xm4) && err.is_none();
             changed = true;
             self.connecting = false;
             self.set_active_tx(None);
@@ -3552,6 +4048,23 @@ impl SonyBackend for WindowsBackend {
             self.in_tray = hidden;
             self.sync_tray_keys();
         }
+    }
+
+    fn is_backgrounded(&self) -> bool {
+        self.in_tray
+    }
+
+    fn xm4_needs_pairing(&self) -> bool {
+        !self.xm4_pair_ready
+    }
+
+    fn take_xm4_pairing_notice(&mut self) -> bool {
+        std::mem::take(&mut self.show_pairing)
+    }
+
+    fn open_bluetooth_settings(&self) {
+        #[cfg(windows)]
+        win_bt::open_bluetooth_settings();
     }
 
     fn take_window_command(&mut self) -> Option<WindowCommand> {

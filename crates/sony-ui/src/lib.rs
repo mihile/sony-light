@@ -188,7 +188,6 @@ pub enum AudioRoute {
     /// Change the audio transport without changing the stored LE setting.
     Classic,
     DisableLe,
-    #[cfg(target_os = "android")]
     LePairing,
     Lc3,
 }
@@ -522,14 +521,18 @@ impl<B: SonyBackend> SonyLightApp<B> {
         }
 
         // Handle commands coming from the Windows system tray
+        let mut woke_window = false;
         while let Some(wcmd) = self.backend.take_window_command() {
             match wcmd {
                 WindowCommand::Show => {
+                    woke_window = true;
                     self.backend.set_in_tray(false);
                     self.hide_on_boot_frames = 0;
+                    self.next_scan = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
                 WindowCommand::Quit => {
                     self.force_quit = true;
@@ -610,10 +613,15 @@ impl<B: SonyBackend> SonyLightApp<B> {
             }
             self.prev_le_audio_pending = le_pending;
 
-            if is_xm4 && le_pending.is_none() && !le_failed && le_audio == Some(true)
-                && self.xm4_first_setup && self.backend.xm4_needs_pairing() {
-                self.xm4_first_setup = false;
-                self.show_xm4_pairing_notice = !self.backend.notice_prefs().hide_xm4_le_pairing;
+            if is_xm4 && le_pending.is_none() && !le_failed && le_audio == Some(true) {
+                if self.backend.state().le_audio_bridge {
+                    // Auto-pairing already succeeded and LE Audio is live; never show manual pairing guide.
+                    self.xm4_first_setup = false;
+                    self.show_xm4_pairing_notice = false;
+                } else if self.xm4_first_setup && self.backend.xm4_needs_pairing() {
+                    self.xm4_first_setup = false;
+                    self.show_xm4_pairing_notice = !self.backend.notice_prefs().hide_xm4_le_pairing;
+                }
             }
 
             if let Some(request) = &mut self.playback_request {
@@ -627,10 +635,18 @@ impl<B: SonyBackend> SonyLightApp<B> {
             }
         }
 
-        let backgrounded = self.backend.is_backgrounded();
+        let backgrounded = !woke_window
+            && (self.backend.is_backgrounded()
+                || ctx.input(|i| i.viewport().minimized.unwrap_or(false)));
+        if backgrounded {
+            // Window is hidden in tray or minimized: skip painting widgets/spinners/animations
+            // because Windows SwapBuffers does not VSync-wait while hidden, turning any
+            // continuous request_repaint() (such as ui.spinner()) into a 100% CPU busy loop.
+            return;
+        }
         // Discovery only observes the OS. A host must explicitly ask for MDR
         // control each time, even when music remains connected.
-        if !self.force_quit && !backgrounded && standby && !self.backend.is_connecting() {
+        if !self.force_quit && standby && !self.backend.is_connecting() {
             if had_control || self.next_scan.is_none_or(|next| next <= Instant::now()) {
                 self.backend.refresh_devices();
                 self.next_scan = Some(Instant::now() + Duration::from_secs(4));
@@ -647,12 +663,10 @@ impl<B: SonyBackend> SonyLightApp<B> {
         }
 
         // Workers wake egui immediately on state change. Keep only a slow safety poll while visible.
-        if !backgrounded {
-            if self.backend.is_connecting() || self.backend.is_refreshing() {
-                ctx.request_repaint_after(Duration::from_secs(1));
-            } else if self.backend.state().connected {
-                ctx.request_repaint_after(Duration::from_secs(5));
-            }
+        if self.backend.is_connecting() || self.backend.is_refreshing() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else if self.backend.state().connected {
+            ctx.request_repaint_after(Duration::from_secs(5));
         }
 
         let mut pending_actions = Vec::new();
@@ -1315,7 +1329,8 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 self.confirm_xm4_le_switch = false;
             }
         } else if self.show_xm4_pairing_notice {
-            let mut close = false;
+            let mut open_settings = false;
+            let mut dismiss = false;
             let modal_w = (ctx.screen_rect().width() - 48.0).clamp(250.0, 310.0);
             let modal = egui::Modal::new(egui::Id::new("xm4_pairing_notice"))
                 .frame(
@@ -1354,32 +1369,36 @@ impl<B: SonyBackend> SonyLightApp<B> {
                     ui.add_space(8.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new("한쪽만 등록되고 다른 쪽이 계속 실패하면 휴대폰 블루투스를 껐다 켠 뒤 다시 시도하세요. 목록에 안 보이면 양쪽 터치 센서를 약 5초간 누르세요.")
-                                .size(11.5)
-                                .color(TEXT_MUTED),
+                            RichText::new(if cfg!(target_os = "android") {
+                                "한쪽만 등록되고 다른 쪽이 계속 실패하면 휴대폰 블루투스를 껐다 켠 뒤 다시 시도하세요. 목록에 안 보이면 양쪽 터치 센서를 약 5초간 누르세요."
+                            } else {
+                                "한쪽만 등록되고 다른 쪽이 계속 실패하면 Windows 블루투스를 껐다 켠 뒤 다시 시도하세요. 목록에 안 보이면 양쪽 터치 센서를 약 5초간 누르세요."
+                            })
+                            .size(11.5)
+                            .color(TEXT_MUTED),
                         )
                         .wrap(),
                     );
                     ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        sony_checkbox(ui, &mut self.xm4_pairing_dont_show, "다시 보지 않기");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            close = centered_button(
-                                ui,
-                                "블루투스 설정",
-                                Vec2::new(112.0, 32.0),
-                                true,
-                                SONY_BLUE,
-                                SURFACE_CONTROL,
-                                8.0,
-                                13.0,
-                            )
-                            .clicked();
-                        });
+                    sony_checkbox(ui, &mut self.xm4_pairing_dont_show, "다시 보지 않기");
+                    ui.add_space(12.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        open_settings = centered_button(
+                            ui,
+                            "블루투스 설정",
+                            Vec2::new(112.0, 32.0),
+                            true,
+                            SONY_BLUE,
+                            SURFACE_CONTROL,
+                            8.0,
+                            13.0,
+                        )
+                        .clicked();
+                        dismiss = action_button(ui, "닫기", false);
                     });
                 });
-            if close || modal.should_close() {
-                if close { self.backend.open_bluetooth_settings(); }
+            if open_settings || dismiss || modal.should_close() {
+                if open_settings { self.backend.open_bluetooth_settings(); }
                 if self.xm4_pairing_dont_show {
                     let mut p = self.backend.notice_prefs();
                     p.hide_xm4_le_pairing = true;
@@ -1518,7 +1537,6 @@ impl<B: SonyBackend> SonyLightApp<B> {
             if let Some(dev) = self.backend.devices().iter().find(|d| {
                 normalize_sony_name(&d.name).eq_ignore_ascii_case(&model)
             }).cloned() {
-                #[cfg(target_os = "android")]
                 if route == AudioRoute::LePairing {
                     self.show_toast("LE 오디오 페어링 모드로 전환합니다.");
                 }
@@ -1601,8 +1619,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                             .split_whitespace()
                             .next()
                             .is_some_and(|c| c.eq_ignore_ascii_case("LC3"));
-                    let show_lc3 = cfg!(target_os = "android")
-                        && xm4
+                    let show_lc3 = xm4
                         && !on_lc3
                         && !self.backend.xm4_needs_pairing();
                     let buttons = if show_lc3 { 150.0 } else { 88.0 };
@@ -2393,5 +2410,83 @@ mod motion_tests {
             });
         }
         assert_eq!(clicks, [2, 29]);
+    }
+
+    #[test]
+    fn backgrounded_tray_skips_spinners_and_stops_repaint_loop() {
+        struct TraySpinBackend {
+            state: DeviceState,
+            in_tray: bool,
+        }
+        impl SonyBackend for TraySpinBackend {
+            fn refresh_devices(&mut self) {}
+            fn is_refreshing(&self) -> bool { true }
+            fn devices(&self) -> &[BluetoothDeviceEntry] { &[] }
+            fn connect(&mut self, _: &BluetoothDeviceEntry) {}
+            fn disconnect(&mut self) {}
+            fn send_action(&mut self, _: DeviceAction) {}
+            fn poll(&mut self) -> bool { false }
+            fn state(&self) -> &DeviceState { &self.state }
+            fn is_connecting(&self) -> bool { true }
+            fn last_error(&self) -> Option<&str> { None }
+            fn clear_error(&mut self) {}
+            fn set_in_tray(&mut self, hidden: bool) { self.in_tray = hidden; }
+            fn is_backgrounded(&self) -> bool { self.in_tray }
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = SonyLightApp::new_with_hidden(
+            TraySpinBackend { state: DeviceState::default(), in_tray: true },
+            0.0,
+            true,
+        );
+        // Drain the 3 boot hide frames; once hidden, frame 4+ must not request any repaint
+        // even while is_connecting() and is_refreshing() are true.
+        let mut last_delay = Duration::ZERO;
+        for frame in 0..6 {
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(frame as f64 / 60.0),
+                    ..Default::default()
+                },
+                |ctx| app.render(ctx),
+            );
+            last_delay = out
+                .viewport_output
+                .values()
+                .map(|v| v.repaint_delay)
+                .min()
+                .unwrap_or(Duration::MAX);
+        }
+        assert_eq!(last_delay, Duration::MAX);
+    }
+
+    #[test]
+    fn xm4_connected_le_bridge_never_opens_manual_pairing_modal() {
+        struct StalePairingBackend {
+            state: DeviceState,
+        }
+        impl SonyBackend for StalePairingBackend {
+            fn refresh_devices(&mut self) {}
+            fn is_refreshing(&self) -> bool { false }
+            fn devices(&self) -> &[BluetoothDeviceEntry] { &[] }
+            fn connect(&mut self, _: &BluetoothDeviceEntry) {}
+            fn disconnect(&mut self) {}
+            fn send_action(&mut self, _: DeviceAction) {}
+            fn poll(&mut self) -> bool { false }
+            fn state(&self) -> &DeviceState { &self.state }
+            fn is_connecting(&self) -> bool { false }
+            fn last_error(&self) -> Option<&str> { None }
+            fn clear_error(&mut self) {}
+            fn xm4_needs_pairing(&self) -> bool { true }
+        }
+        let mut st = sony_mdr_core::le_bridge::default_xm4_le_bridge_state("WF-1000XM4", "2.3.1");
+        st.audio_codec = "LC3 (LE Audio)".into();
+        let mut app = SonyLightApp::new(StalePairingBackend { state: st }, 0.0);
+        app.xm4_first_setup = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| app.render(ctx));
+        assert!(!app.show_xm4_pairing_notice);
+        assert!(!app.xm4_first_setup);
     }
 }

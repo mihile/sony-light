@@ -16,8 +16,22 @@ const IID_IPOLICY_CONFIG: GUID = GUID::from_u128(0xF8679F50_850A_41CF_9C72_430F2
 
 const E_RENDER: i32 = 0;
 const DEVICE_STATE_ACTIVE: u32 = 1;
+const DEVICE_STATE_UNPLUGGED: u32 = 8;
 const STGM_READ: u32 = 0;
 const VT_LPWSTR: u16 = 31;
+const IID_IDEVICE_TOPOLOGY: GUID = GUID::from_u128(0x2A07407E_6497_4A18_9787_32F79BD0D98F);
+const IID_IKS_CONTROL: GUID = GUID::from_u128(0x28F54685_06FD_11D2_B27A_00A0C9223196);
+const KSPROPSETID_BT_AUDIO: GUID = GUID::from_u128(0x7FA06C40_B8F6_4C7E_8556_E8C33A12E54D);
+const KSPROPERTY_ONESHOT_RECONNECT: u32 = 0;
+const KSPROPERTY_ONESHOT_DISCONNECT: u32 = 1;
+const KSPROPERTY_TYPE_GET: u32 = 1;
+
+#[repr(C)]
+struct KsIdentifier {
+    set: GUID,
+    id: u32,
+    flags: u32,
+}
 
 #[repr(C)]
 struct PropertyKey {
@@ -139,6 +153,20 @@ pub fn is_matching_le_audio_endpoint(friendly_name: &str, model_hint: &str) -> b
     hint.is_empty() || lower.contains(&hint)
 }
 
+/// Pure helper: return true when `friendly_name` is the stereo Classic A2DP
+/// headphones render endpoint (not LE Audio and not HFP/Hands-Free).
+pub fn is_matching_classic_audio_endpoint(friendly_name: &str, model_hint: &str) -> bool {
+    let lower = friendly_name.to_ascii_lowercase();
+    if lower.contains("le audio")
+        || lower.contains("hands-free")
+        || friendly_name.contains("머리에 거는 수화기")
+    {
+        return false;
+    }
+    let hint = normalize_hint(model_hint);
+    !hint.is_empty() && lower.contains(&hint)
+}
+
 unsafe fn read_friendly_name(device: &ComPtr) -> Option<String> {
     let open_store: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
         device.vtable_fn(4);
@@ -212,9 +240,7 @@ fn active_endpoint(model_hint: &str, le: bool) -> Result<Option<(Vec<u16>, Strin
             let matches = if le {
                 is_matching_le_audio_endpoint(&name, model_hint)
             } else {
-                let lower = name.to_ascii_lowercase();
-                lower.contains(&normalize_hint(model_hint)) && !lower.contains("le audio")
-                    && !lower.contains("hands-free") && !lower.contains("머리에 거는 수화기")
+                is_matching_classic_audio_endpoint(&name, model_hint)
             };
             if !matches {
                 continue;
@@ -237,6 +263,173 @@ fn active_endpoint(model_hint: &str, le: bool) -> Result<Option<(Vec<u16>, Strin
 
 pub fn has_le_audio_endpoint(model_hint: &str) -> bool {
     matches!(active_endpoint(model_hint, true), Ok(Some(_)))
+}
+
+pub fn has_classic_audio_endpoint(model_hint: &str) -> bool {
+    matches!(active_endpoint(model_hint, false), Ok(Some(_)))
+}
+
+/// Trigger a clean Windows Bluetooth audio driver connect (`KSPROPERTY_ONESHOT_RECONNECT`)
+/// or disconnect (`KSPROPERTY_ONESHOT_DISCONNECT`) via `IKsControl` on the matching
+/// stereo render endpoint (works for both Classic A2DP and Windows 11 LE Audio).
+pub fn ks_bt_audio_control(model_hint: &str, le: bool, connect: bool) -> Result<String, String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enum_iface: windows::core::IUnknown =
+            CoCreateInstance(&CLSID_MM_DEVICE_ENUMERATOR, None, CLSCTX_ALL)
+                .map_err(|e| format!("MMDeviceEnumerator 생성 실패: {e}"))?;
+        let mut enum_raw: *mut c_void = ptr::null_mut();
+        let qi: extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32 =
+            ComPtr_vtable_fn_raw(windows::core::Interface::as_raw(&enum_iface), 0);
+        let hr = qi(
+            windows::core::Interface::as_raw(&enum_iface),
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enum_raw,
+        );
+        if hr < 0 || enum_raw.is_null() {
+            return Err(format!("IMMDeviceEnumerator QI 실패 (0x{:08X})", hr as u32));
+        }
+        let enumerator = ComPtr(enum_raw);
+
+        let enum_endpoints: extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32 =
+            enumerator.vtable_fn(3);
+        let get_device: extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32 =
+            enumerator.vtable_fn(5);
+        let mut col_raw: *mut c_void = ptr::null_mut();
+        let hr = enum_endpoints(
+            enumerator.0,
+            E_RENDER,
+            DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED,
+            &mut col_raw,
+        );
+        if hr < 0 || col_raw.is_null() {
+            return Err(format!("EnumAudioEndpoints 실패 (0x{:08X})", hr as u32));
+        }
+        let collection = ComPtr(col_raw);
+
+        let get_count: extern "system" fn(*mut c_void, *mut u32) -> i32 = collection.vtable_fn(3);
+        let item_fn: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+            collection.vtable_fn(4);
+        let mut count = 0u32;
+        if get_count(collection.0, &mut count) < 0 {
+            return Err("IMMDeviceCollection::GetCount 실패".to_string());
+        }
+
+        for i in 0..count {
+            let mut dev_raw: *mut c_void = ptr::null_mut();
+            if item_fn(collection.0, i, &mut dev_raw) < 0 || dev_raw.is_null() {
+                continue;
+            }
+            let dev = ComPtr(dev_raw);
+            let Some(name) = read_friendly_name(&dev) else {
+                continue;
+            };
+            let matches = if le {
+                is_matching_le_audio_endpoint(&name, model_hint)
+            } else {
+                is_matching_classic_audio_endpoint(&name, model_hint)
+            };
+            if !matches {
+                continue;
+            }
+
+            // IMMDevice::Activate(IID_IDeviceTopology, CLSCTX_ALL, NULL, &topo)
+            let activate: extern "system" fn(
+                *mut c_void,
+                *const GUID,
+                u32,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = dev.vtable_fn(3);
+            let mut topo_raw: *mut c_void = ptr::null_mut();
+            let hr = activate(dev.0, &IID_IDEVICE_TOPOLOGY, CLSCTX_ALL.0, ptr::null(), &mut topo_raw);
+            if hr < 0 || topo_raw.is_null() {
+                return Err(format!("IDeviceTopology Activate 실패 (0x{:08X})", hr as u32));
+            }
+            let topo = ComPtr(topo_raw);
+
+            // IDeviceTopology::GetConnector(0, &connector) -> vtable slot 4
+            let get_conn: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                topo.vtable_fn(4);
+            let mut conn_raw: *mut c_void = ptr::null_mut();
+            let hr = get_conn(topo.0, 0, &mut conn_raw);
+            if hr < 0 || conn_raw.is_null() {
+                return Err(format!("GetConnector(0) 실패 (0x{:08X})", hr as u32));
+            }
+            let conn = ComPtr(conn_raw);
+
+            // IConnector::GetDeviceIdConnectedTo(&adapter_id) -> vtable slot 10
+            let get_conn_dev_id: extern "system" fn(*mut c_void, *mut *mut u16) -> i32 =
+                conn.vtable_fn(10);
+            let mut adapter_id_raw: *mut u16 = ptr::null_mut();
+            let hr = get_conn_dev_id(conn.0, &mut adapter_id_raw);
+            if hr < 0 || adapter_id_raw.is_null() {
+                return Err(format!("GetDeviceIdConnectedTo 실패 (0x{:08X})", hr as u32));
+            }
+            let adapter_id = CoTaskMemStr(adapter_id_raw);
+
+            let mut adapter_raw: *mut c_void = ptr::null_mut();
+            let hr = get_device(enumerator.0, adapter_id.0, &mut adapter_raw);
+            if hr < 0 || adapter_raw.is_null() {
+                return Err(format!("GetDevice(adapter) 실패 (0x{:08X})", hr as u32));
+            }
+            let adapter = ComPtr(adapter_raw);
+
+            let adapter_activate: extern "system" fn(
+                *mut c_void,
+                *const GUID,
+                u32,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32 = adapter.vtable_fn(3);
+            let mut ks_raw: *mut c_void = ptr::null_mut();
+            let hr = adapter_activate(
+                adapter.0,
+                &IID_IKS_CONTROL,
+                CLSCTX_ALL.0,
+                ptr::null(),
+                &mut ks_raw,
+            );
+            if hr < 0 || ks_raw.is_null() {
+                return Err(format!("IKsControl Activate 실패 (0x{:08X})", hr as u32));
+            }
+            let ks = ComPtr(ks_raw);
+
+            // IKsControl::KsProperty -> vtable slot 3
+            let ks_property: extern "system" fn(
+                *mut c_void,
+                *const KsIdentifier,
+                u32,
+                *mut c_void,
+                u32,
+                *mut u32,
+            ) -> i32 = ks.vtable_fn(3);
+            let prop = KsIdentifier {
+                set: KSPROPSETID_BT_AUDIO,
+                id: if connect {
+                    KSPROPERTY_ONESHOT_RECONNECT
+                } else {
+                    KSPROPERTY_ONESHOT_DISCONNECT
+                },
+                flags: KSPROPERTY_TYPE_GET,
+            };
+            let mut bytes_ret = 0u32;
+            let hr = ks_property(
+                ks.0,
+                &prop,
+                std::mem::size_of::<KsIdentifier>() as u32,
+                ptr::null_mut(),
+                0,
+                &mut bytes_ret,
+            );
+            if hr < 0 {
+                return Err(format!("KsProperty 실패 (0x{:08X})", hr as u32));
+            }
+            return Ok(name);
+        }
+
+        Err("일치하는 블루투스 오디오 장치를 찾지 못했습니다".to_string())
+    }
 }
 
 pub fn restore_le_audio_default_endpoint(model_hint: &str) -> Result<String, String> {
@@ -324,5 +517,26 @@ mod tests {
     #[test]
     fn propvariant_size_matches_win64_abi() {
         assert_eq!(std::mem::size_of::<PropVariant>(), 24);
+        assert_eq!(std::mem::size_of::<KsIdentifier>(), 24);
+    }
+
+    #[test]
+    fn matches_only_stereo_classic_audio_endpoint() {
+        assert!(is_matching_classic_audio_endpoint(
+            "헤드폰 (WF-1000XM4)",
+            "WF-1000XM4"
+        ));
+        assert!(!is_matching_classic_audio_endpoint(
+            "헤드폰 (2- WF-1000XM4(LE Audio)_L)",
+            "WF-1000XM4"
+        ));
+        assert!(!is_matching_classic_audio_endpoint(
+            "머리에 거는 수화기 (WF-1000XM4)",
+            "WF-1000XM4"
+        ));
+        assert!(!is_matching_classic_audio_endpoint(
+            "WF-1000XM4 Hands-Free",
+            "WF-1000XM4"
+        ));
     }
 }

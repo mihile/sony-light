@@ -1015,7 +1015,6 @@ pub fn draw_connect_tab(
                             .color(TEXT_MUTED),
                     );
                 }
-                #[cfg(target_os = "android")]
                 {
                     ui.add_space(7.0);
                     ui.add_enabled_ui(state.connected && state.le_audio_pending.is_none(), |ui| {

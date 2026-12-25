@@ -753,6 +753,25 @@ fn open_bridge_session(classic_mac: &str, label: &str) -> Result<MdrSession, Str
     Ok(session)
 }
 
+fn open_xm4_classic_session(mac: &str, require_le_flag: bool) -> Result<MdrSession, String> {
+    for attempt in 0..4 {
+        let label = jni_bridge::connect_with_exclude(mac, "")?;
+        match open_bridge_session(mac, &label) {
+            Ok(s) if s.state.battery.has_live_pair() && (!require_le_flag || s.state.le_audio.is_some()) => {
+                return Ok(s);
+            }
+            other => {
+                log::warn!("XM4 classic handshake {attempt}: {:?}", other.err());
+                jni_bridge::disconnect();
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(1900));
+                }
+            }
+        }
+    }
+    Err("양쪽 이어버드를 확인하지 못했습니다. 다른 기기의 연결을 잠시 끊고 다시 시도하세요.".into())
+}
+
 // A profile connection alone does not change the setting stored on the buds.
 // Returns `Ok(true)` when first-time setup auto-paired both LE Audio buds.
 fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Result<bool, String> {
@@ -764,22 +783,7 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
         // Verified on WF-1000XM4 2.3.1: 94 00 00 -> 4C 00 02 -> 98 00 2F 01 enables
         // LE Audio AND enters LE Audio pairing discovery (AD flag 0x06 + CSIP RSI)
         // on both L and R without holding both touch sensors.
-        let mut session = None;
-        for attempt in 0..4 {
-            let label = jni_bridge::connect_with_exclude(mac, "")?;
-            match open_bridge_session(mac, &label) {
-                Ok(s) if s.state.battery.has_live_pair() => {
-                    session = Some(s);
-                    break;
-                }
-                other => {
-                    log::warn!("XM4 initial pairing handshake {attempt}: {:?}", other.err());
-                    jni_bridge::disconnect();
-                    if attempt < 3 { thread::sleep(Duration::from_millis(1900)); }
-                }
-            }
-        }
-        let s = session.ok_or("양쪽 이어버드를 확인하지 못했습니다. 다른 기기의 연결을 잠시 끊고 다시 시도하세요.")?;
+        let s = open_xm4_classic_session(mac, false)?;
         let le_macs = s.state.xm4_le_macs.clone();
         if let Some((r_mac, l_mac)) = &le_macs {
             jni_bridge::remember_xm4_le_macs(r_mac, l_mac);
@@ -789,6 +793,7 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
         // before sending 4C 00 02 (which enters "Bluetooth pairing" mode).
         if setup && route != AudioRoute::LePairing && jni_bridge::xm4_pair_registered() {
             log::info!("XM4 LE buds already bonded by MAC; skipping 4C 00 02 pairing mode");
+            let s = ensure_xm4_le_prepped(mac, s, true)?;
             let mode_changed = set_xm4_mode(s, true)?;
             jni_bridge::disconnect();
             if mode_changed {
@@ -798,6 +803,7 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
             jni_bridge::select_xm4_route(mac, true, false)?;
             return Ok(true);
         }
+        let s = ensure_xm4_le_prepped(mac, s, false)?;
         let result = start_xm4_le_pairing(s);
         jni_bridge::disconnect();
         // Do NOT reconnect Classic here — reconnecting immediately cancels LE pairing mode.
@@ -813,22 +819,11 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
         return Ok(false);
     }
     if needs_mode && route != AudioRoute::Classic {
-        let mut session = None;
-        for attempt in 0..4 {
-            let label = jni_bridge::connect_with_exclude(mac, "")?;
-            match open_bridge_session(mac, &label) {
-                Ok(s) if s.state.le_audio.is_some() && s.state.battery.has_live_pair() => {
-                    session = Some(s);
-                    break;
-                }
-                other => {
-                    log::warn!("XM4 initial mode handshake {attempt}: {:?}", other.err());
-                    jni_bridge::disconnect();
-                    if attempt < 3 { thread::sleep(Duration::from_millis(1900)); }
-                }
-            }
+        let mut s = open_xm4_classic_session(mac, true)?;
+        if le {
+            s = ensure_xm4_le_prepped(mac, s, true)?;
         }
-        let result = set_xm4_mode(session.ok_or("양쪽 이어버드를 확인하지 못했습니다. 다른 기기의 연결을 잠시 끊고 다시 시도하세요.")?, le);
+        let result = set_xm4_mode(s, le);
         jni_bridge::disconnect();
         if result? {
             // The buds may close RFCOMM before the delayed mode readback.
@@ -867,6 +862,61 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
         return Err("양쪽의 일반 연결을 확인하지 못했습니다. 다른 기기의 XM4 연결을 잠시 끊어 주세요.".into());
     }
     Ok(false)
+}
+
+// Disable DSEE Extreme and Multipoint on XM4 before entering LE Audio (state=1).
+// Returns Ok(true) if RFCOMM dropped during conditioning, Ok(false) if still open.
+fn prepare_xm4_for_le_audio(session: &mut MdrSession) -> Result<bool, String> {
+    let actions = sony_mdr_core::v2::xm4_le_prep_actions(&session.state);
+    if actions.is_empty() {
+        return Ok(false);
+    }
+    log::info!("XM4 Android LE Audio prep: {} action(s)", actions.len());
+    for action in actions {
+        let packets = session.apply_action(action);
+        for packet in packets {
+            if jni_bridge::write_bytes(&packet).is_err() {
+                return Ok(true);
+            }
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            let replies = match jni_bridge::read_bytes() {
+                Ok(Some(bytes)) => session.on_bytes_received(&bytes),
+                Ok(None) => {
+                    thread::sleep(Duration::from_millis(25));
+                    session.poll_timeout()
+                }
+                Err(_) => return Ok(true),
+            };
+            for packet in replies {
+                if jni_bridge::write_bytes(&packet).is_err() {
+                    return Ok(true);
+                }
+            }
+            if session.is_idle() && !session.has_pending_mp_prompt() {
+                break;
+            }
+        }
+    }
+    Ok(false)
+}
+
+// Disable DSEE Extreme and Multipoint on XM4 before entering LE Audio (state=1).
+// If disabling Multipoint causes XM4 to reboot Classic Bluetooth (~3.7s), wait and
+// reopen a fresh RFCOMM session before proceeding to LE Audio mode/pairing.
+fn ensure_xm4_le_prepped(
+    mac: &str,
+    mut session: MdrSession,
+    require_le_flag: bool,
+) -> Result<MdrSession, String> {
+    if prepare_xm4_for_le_audio(&mut session)? {
+        log::info!("XM4 rebooted Classic after LE Audio prep; reconnecting RFCOMM");
+        jni_bridge::disconnect();
+        thread::sleep(Duration::from_millis(3800));
+        return open_xm4_classic_session(mac, require_le_flag);
+    }
+    Ok(session)
 }
 
 // true means a post-write disconnect requires verification after restart.
@@ -1920,6 +1970,11 @@ impl SonyBackend for AndroidBackend {
         }
         let event = self.evt_rx.as_ref().and_then(sony_ui::DeviceReceiver::take);
         if let Some(sony_ui::DeviceEvent::Updated(snapshot)) = event {
+            if snapshot.le_audio_bridge && snapshot.le_audio == Some(true) {
+                self.xm4_pair_ready = true;
+                self.setting_up_xm4 = false;
+                self.show_pairing = false;
+            }
             self.connecting = false;
             self.state = snapshot;
             changed = true;

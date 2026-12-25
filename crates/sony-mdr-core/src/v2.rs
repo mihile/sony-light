@@ -1937,8 +1937,12 @@ pub fn encode_v2_action(action: &DeviceAction, state: &DeviceState) -> Vec<Outgo
         DeviceAction::SetGeneralSettingBool { slot, enabled } => {
             let xm4_mp = state.model_name.eq_ignore_ascii_case("WF-1000XM4")
                 && state.general_settings.iter().any(|g| g.slot == *slot && g.title == "MULTIPOINT_SETTING");
-            if xm4_mp && *enabled {
-                if state.le_audio != Some(false) || state.le_audio_pending.is_some() { return out; }
+            if xm4_mp {
+                if *enabled && (state.le_audio != Some(false) || state.le_audio_pending.is_some()) {
+                    return out;
+                }
+                // XM4 2.3.1 requires enabling fixed-message alerts (0x94 00 00) and confirming
+                // alert 0x07 for both enabling and disabling MULTIPOINT_SETTING.
                 push_t1(&mut out, vec![t1::cmd::ALERT_SET_STATUS, t1::alert::FIXED_MESSAGE, 0]);
             }
             let v = if *enabled { 0x00 } else { 0x01 };
@@ -1946,9 +1950,6 @@ pub fn encode_v2_action(action: &DeviceAction, state: &DeviceState) -> Vec<Outgo
                 &mut out,
                 vec![t1::cmd::GS_SET_PARAM, slot_to_gs_inquired(*slot), 0x00, v],
             );
-            if xm4_mp && !*enabled {
-                push_t1(&mut out, vec![t1::cmd::GS_GET_PARAM, slot_to_gs_inquired(*slot)]);
-            }
         }
         DeviceAction::SetGeneralSettingList { slot, index } => {
             push_t1(
@@ -2026,6 +2027,26 @@ fn slot_to_gs_inquired(slot: u8) -> u8 {
         3 => 0xD4,
         other => 0xD1 + (other & 3),
     }
+}
+
+/// Official MDR actions that stabilize WF-1000XM4 LE Audio (state=1):
+/// - DSEE Extreme OFF keeps DSP input at 48 kHz (250 us HWSRC margin vs 166.7 us at 96 kHz).
+/// - Multipoint OFF disables Classic multi-device contention while LE Audio is active.
+pub fn xm4_le_prep_actions(state: &DeviceState) -> Vec<DeviceAction> {
+    let mut actions = Vec::new();
+    if state.dsee_enabled {
+        actions.push(DeviceAction::SetDsee(false));
+    }
+    if let Some(slot) = state.general_settings.iter().find_map(|g| {
+        if g.title == "MULTIPOINT_SETTING" && matches!(g.value, GeneralSettingValue::Bool(true)) {
+            Some(g.slot)
+        } else {
+            None
+        }
+    }) {
+        actions.push(DeviceAction::SetGeneralSettingBool { slot, enabled: false });
+    }
+    actions
 }
 
 fn mac_to_17_bytes(mac: &str) -> [u8; 17] {

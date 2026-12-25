@@ -323,6 +323,10 @@ impl MdrSession {
         self.mp_restart.is_some_and(|sent| sent.elapsed() < Duration::from_secs(3))
     }
 
+    pub fn has_pending_mp_prompt(&self) -> bool {
+        self.mp_prompt.is_some()
+    }
+
     /// Never reclaim an established session after losing the control channel.
     /// The OS audio connection can outlive it, including on the XM6 over GATT.
     pub fn yield_on_control_loss(&self) -> bool {
@@ -1247,9 +1251,11 @@ impl MdrSession {
         let mut out = Vec::new();
         if self.in_flight.is_none() {
             if let Some(packet) = self.tx_queue.pop_front() {
-                if let [v2::t1::cmd::GS_SET_PARAM, inq @ 0xd1..=0xd4, 0, 0] = packet.payload.as_slice() {
-                    if packet.data_type == DataType::DataMdr && self.state.model_name.eq_ignore_ascii_case("WF-1000XM4")
-                        && self.state.le_audio == Some(false)
+                if let [v2::t1::cmd::GS_SET_PARAM, inq @ 0xd1..=0xd4, 0, val @ (0 | 1)] = packet.payload.as_slice() {
+                    let allowed = *val == 1 || self.state.le_audio == Some(false);
+                    if packet.data_type == DataType::DataMdr
+                        && self.state.model_name.eq_ignore_ascii_case("WF-1000XM4")
+                        && allowed
                         && self.state.general_settings.iter().any(|g| g.slot == *inq - 0xd1 && g.title == "MULTIPOINT_SETTING")
                     {
                         self.mp_prompt = Some((*inq, Instant::now()));
@@ -2554,6 +2560,31 @@ mod xm4_le_tests {
         check(s.on_bytes_received(&pack_ack(1)), &[0xd6, 0xd2]);
         s.on_bytes_received(&pack_ack(0));
         assert_eq!(rx(&mut s, 0, &[0x99, 0, 7, 1]).len(), 1);
+    }
+
+    #[test]
+    fn xm4_multipoint_disable_confirms_alert_in_le_audio_and_prep_actions_cover_dsee() {
+        let mut s = xm4();
+        s.state.fw_version = "2.3.1".into();
+        s.state.le_audio = Some(true);
+        s.state.dsee_enabled = true;
+        s.state.general_settings.push(GeneralSetting {
+            slot: 1, title: "MULTIPOINT_SETTING".into(), subtitle: String::new(),
+            value: GeneralSettingValue::Bool(true),
+        });
+        let prep = v2::xm4_le_prep_actions(&s.state);
+        assert_eq!(prep.len(), 2);
+        assert!(matches!(prep[0], DeviceAction::SetDsee(false)));
+        assert!(matches!(prep[1], DeviceAction::SetGeneralSettingBool { slot: 1, enabled: false }));
+
+        check(s.apply_action(prep[1].clone()), &[0x94, 0, 0]);
+        check(s.on_bytes_received(&pack_ack(0)), &[0xd8, 0xd2, 0, 1]);
+        assert!(s.has_pending_mp_prompt());
+        s.on_bytes_received(&pack_ack(1));
+        check(rx(&mut s, 0, &[0x99, 0, 7, 1]), &[0x98, 0, 7, 1]);
+        assert!(!s.has_pending_mp_prompt());
+        check(s.on_bytes_received(&pack_ack(0)), &[0x94, 0, 1]);
+        check(s.on_bytes_received(&pack_ack(1)), &[0xd6, 0xd2]);
     }
 
     #[test]
