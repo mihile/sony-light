@@ -17,6 +17,20 @@ Lightweight **Sony | Sound Connect** alternative written in Rust (`sony-mdr-core
 - **System**: Wear detection, auto power-off, L/R touch presets & ambient cycle, power off
 - **Platform**: Windows tray, global hotkeys, Alternative A2DP Driver codec switch / Android stereo LE Audio recovery
 
+## WF-1000XM4 on Android · 7.5 ms LC3
+
+If voices sound doubled or distorted after playback resumes, try **7.5 ms LC3 with Low Latency**. On a Galaxy S25 Edge (Android 17) with WF-1000XM4 firmware 2.3.1, the listener heard distortion **roughly once in three tries with the option off** and **none with it on**. The total number of trials was not recorded.
+
+1. Connect the XM4 over LE Audio and start Shizuku on the phone.
+2. In Sony Light, open **App settings → Use Shizuku** (`앱 설정 → Shizuku 사용`) and grant access.
+3. Open **Connection → 7.5 ms codec** (`연결 → 7.5ms 왜곡 방지 코덱`). Turn it on to select Low Latency and request **48 kHz, 90 bytes per ear per frame, 192 kbps stereo**.
+
+The switch requires Android 13+, a running Shizuku service and permission. To restore the default codec, **turn off the 7.5 ms switch before disabling Shizuku**. Disabling Shizuku alone leaves the phone’s codec preference in place.
+
+> **Keep Low Latency enabled.** An earlier 7.5 ms test with High Reliability produced severe distortion in both ears. Sony Light now checks that it can clear the 7.5 ms preference before switching profiles.
+
+[Listening comparison, earlier measurements and verification steps](docs/wf1000xm4-lc3-75ms-20261225.md)
+
 ## Structure
 
 ```text
@@ -27,7 +41,7 @@ crates/
   sony-android/    # Android cdylib (eframe + JNI)
 android/           # Minimal Kotlin RFCOMM / LE recovery bridge
 firmware/          # Offline ARM/Unicorn lab (no Sony firmware binaries)
-docs/              # Sanitized Round 1-3 probe log
+docs/              # LE Audio experiments, measurements and test reports
 ```
 
 ## Build and Run
@@ -46,6 +60,7 @@ adb install -r android\app\build\outputs\apk\debug\app-debug.apk
 ### WF-1000XM6 Notes
 
 - **Codec switching**: Displays live media route/codec. On Windows with Alternative A2DP Driver 1.8.x (AAC + LDAC), switches from the header codec control.
+- **One earbud stuck connecting (Android 17+)** — In **App settings → Connection recovery**, approve both earbuds and select the affected side. When diagnostics identify the pair, manual recovery is available even with one side offline. It may refresh the GATT cache and briefly disconnect both earbuds.
 - **Stereo LE recovery (Android 13+)**: Reconnects a dropped single bud after 4s during playback. Optional `DUMP` permission enables dropped-stream detection on Android 17+ (no raw output saved/sent):
   `adb shell pm grant com.sonylight.app android.permission.DUMP`
 

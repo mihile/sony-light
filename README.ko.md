@@ -17,6 +17,20 @@ Windows와 Android에서 Rust(`sony-mdr-core` + 공유 `egui` UI)로 동작하�
 - **시스템**: 착용 감지, 자동 전원 끄기, 좌/우 터치 프리셋·주변 사운드 전환 모드, 전원 끄기
 - **플랫폼**: Windows 트레이·전역 단축키·Alternative A2DP Driver 코덱 전환 / Android LE Audio 좌우 자동 복구
 
+## Android에서 WF-1000XM4 사용하기 · 7.5 ms LC3
+
+재생을 다시 시작할 때 목소리가 겹쳐 들리거나 소리가 깨진다면 **저지연과 7.5 ms LC3를 함께** 사용해 보세요. 갤럭시 S25 Edge(Android 17)와 WF-1000XM4(펌웨어 2.3.1)로 비교 청취했을 때, **끄면 약 3번 중 1번 왜곡이 들렸고 켰을 때는 한 번도 들리지 않았습니다.** 전체 시도 횟수는 기록하지 않았습니다.
+
+1. XM4를 LE 오디오로 연결하고 휴대폰에서 Shizuku 서비스를 시작합니다.
+2. Sony Light의 **앱 설정 → Shizuku 사용**을 켜고 권한을 승인합니다.
+3. **연결 → 7.5ms 왜곡 방지 코덱**을 켭니다. 앱이 저지연 모드를 선택하고 **48 kHz, 한쪽당 프레임당 90바이트, 스테레오 합산 192 kbps**를 요청합니다.
+
+Android 13 이상에서 Shizuku 서비스가 실행 중이고 권한을 승인해야 스위치를 사용할 수 있습니다. 기본 코덱으로 돌아가려면 **Shizuku 사용을 끄기 전에 7.5ms 스위치부터 끄세요.** Shizuku만 끄면 휴대폰에 저장된 코덱 설정은 유지됩니다.
+
+> **저지연 모드를 유지하세요.** 앞선 실험에서 고신뢰도와 7.5 ms를 함께 사용하자 양쪽 모두 심하게 깨졌습니다. 이제 앱은 고신뢰도로 전환하기 전에 7.5 ms 설정을 해제할 수 있는지 확인합니다.
+
+[비교 청취 결과와 이전 측정값, 검증 방법](docs/wf1000xm4-lc3-75ms-20261225.ko.md)
+
 ## 구조
 
 ```text
@@ -27,7 +41,7 @@ crates/
   sony-android/    # Android cdylib (eframe + JNI)
 android/           # 최소 Kotlin RFCOMM / LE 복구 브릿지
 firmware/          # 오프라인 ARM/Unicorn 실험 모듈 (순정 펌웨어 미포함)
-docs/              # 마스킹된 Round 1~3 프로브 로그
+docs/              # LE 오디오 실험, 측정값과 테스트 보고서
 ```
 
 ## 빌드 및 실행
@@ -46,6 +60,7 @@ adb install -r android\app\build\outputs\apk\debug\app-debug.apk
 ### WF-1000XM6 참고
 
 - **코덱 전환**: 실제 출력 경로와 코덱을 표시합니다. Windows Alternative A2DP Driver 1.8.x(AAC/LDAC) 환경에서는 상단 버튼으로 전환할 수 있습니다.
+- **한쪽이 연결 중에 멈춘 경우(Android 17 이상)** — **앱 설정 → 연결 오류 복구**에서 양쪽 기기 연동을 승인하고 문제가 있는 쪽의 재연결을 누르세요. 진단 정보로 좌우를 식별하면 한쪽만 연결돼 있어도 수동 복구가 가능합니다. 이 과정에서 GATT 캐시를 갱신하고 양쪽 연결을 잠시 끊을 수 있습니다.
 - **좌우 LE 복구 (Android 13+)**: 재생 중 한쪽 연결이 끊기면 4초 후 1회 자동 재연결합니다. Android 17+ 스트림 누락 진단(원문 저장/전송 없음)은 선택적으로 권한을 부여합니다:
   `adb shell pm grant com.sonylight.app android.permission.DUMP`
 
