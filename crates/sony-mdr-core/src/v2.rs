@@ -2049,7 +2049,7 @@ pub fn xm4_le_prep_actions(state: &DeviceState) -> Vec<DeviceAction> {
     actions
 }
 
-fn mac_to_17_bytes(mac: &str) -> [u8; 17] {
+pub(crate) fn mac_to_17_bytes(mac: &str) -> [u8; 17] {
     let mut buf = [0u8; 17];
     let bytes = mac.as_bytes();
     let n = bytes.len().min(17);

@@ -59,6 +59,8 @@ adb install -r android\app\build\outputs\apk\debug\app-debug.apk
 
 ### WF-1000XM6 Notes
 
+- **Multipoint playback lock (Windows and Android)** — If the saved device shows “잠금 대기” (lock pending) while the other device is selected, Sony Light checks the playback source and both lock settings again. If only source keeping has reset, it requests the saved source once, keeps both devices connected and waits for the earbuds to confirm the source before locking it. A full unlock on the other device is respected.
+- **Verification** — With a Galaxy S25 Edge and Windows PC connected, the Android app restored the phone lock and confirmed it again after control was released and reacquired. Windows protocol tests cover Classic RFCOMM and BLE, including a missing saved lock and an unlock from the other device. Brief source changes between videos are checked again after 350 ms. Audible interruptions during video changes have not been verified.
 - **Codec switching**: Displays live media route/codec. On Windows with Alternative A2DP Driver 1.8.x (AAC + LDAC), switches from the header codec control.
 - **One earbud stuck connecting (Android 17+)** — In **App settings → Connection recovery**, approve both earbuds and select the affected side. When diagnostics identify the pair, manual recovery is available even with one side offline. It may refresh the GATT cache and briefly disconnect both earbuds.
 - **Stereo LE recovery (Android 13+)**: Reconnects a dropped single bud after 4s during playback. Optional `DUMP` permission enables dropped-stream detection on Android 17+ (no raw output saved/sent):

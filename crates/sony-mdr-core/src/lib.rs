@@ -543,6 +543,62 @@ mod tests {
     }
 
     #[test]
+    fn xm6_windows_rechecks_partial_lock_then_restores_only_the_saved_route() {
+        for transport in ["Windows RFCOMM v2", "Windows BLE GATT"] {
+            for target in [1u8, 2] {
+                let mut dev = VirtualSonyDevice::new_wf1000xm6();
+                dev.model_name = "WF-1000XM6".into();
+                dev.music_hand_over_enabled = false;
+                dev.playback_device_id = 3 - target;
+                let original_devices = dev.devices.clone();
+                let saved = dev.devices[usize::from(target - 1)].0.clone();
+                let mut session = MdrSession::new();
+                session.set_persisted_locked_mac(Some(saved.clone()));
+                let packets = session.start_handshake(transport);
+                exchange(&mut session, &mut dev, packets);
+                assert_eq!(dev.playback_device_id, 3 - target);
+                assert!(dev.source_switch_enabled && !dev.music_hand_over_enabled);
+                session.force_partial_lock_recheck_due_for_test();
+                let packets = session.poll_timeout();
+                exchange(&mut session, &mut dev, packets);
+                assert_eq!(dev.playback_device_id, target);
+                assert_eq!(dev.devices, original_devices);
+                assert!(session.state.multipoint.hardware_locked());
+                assert_eq!(session.state.multipoint.locked_playback_mac, Some(saved));
+                assert!(!dev.source_switch_enabled && !dev.music_hand_over_enabled);
+            }
+        }
+    }
+
+    #[test]
+    fn xm6_windows_leaves_phone_playing_without_a_saved_lock_or_after_peer_unlock() {
+        for transport in ["Windows RFCOMM v2", "Windows BLE GATT"] {
+            for peer_unlock in [false, true] {
+                let mut dev = VirtualSonyDevice::new_wf1000xm6();
+                dev.model_name = "WF-1000XM6".into();
+                dev.music_hand_over_enabled = false;
+                dev.playback_device_id = 2;
+                let mut session = MdrSession::new();
+                if peer_unlock {
+                    session.set_persisted_locked_mac(Some(dev.devices[0].0.clone()));
+                }
+                let packets = session.start_handshake(transport);
+                exchange(&mut session, &mut dev, packets);
+                if peer_unlock {
+                    session.force_partial_lock_recheck_due_for_test();
+                    dev.music_hand_over_enabled = true;
+                }
+                let packets = session.poll_timeout();
+                exchange(&mut session, &mut dev, packets);
+                assert_eq!(dev.playback_device_id, 2);
+                assert!(dev.source_switch_enabled);
+                assert_eq!(dev.music_hand_over_enabled, peer_unlock);
+                assert!(session.state.multipoint.locked_playback_mac.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn xm6_restart_does_not_restore_a_lock_released_by_the_other_host() {
         for active in [1, 2] {
             let mut s = MdrSession::new();
