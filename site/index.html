@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Enable LE Audio (LC3) on Sony WF-1000XM4 | Sony Light</title>
+<meta name="description" content="Set up Bluetooth LE Audio on Sony WF-1000XM4 with Sony Light for Android and Windows. Tested with stock firmware 2.3.1 and 48 kHz LC3 on both earbuds.">
+<link rel="canonical" href="https://mihile.github.io/sony-light/">
+<link rel="alternate" hreflang="en" href="https://mihile.github.io/sony-light/">
+<link rel="alternate" hreflang="ko" href="https://mihile.github.io/sony-light/ko/">
+<link rel="alternate" hreflang="x-default" href="https://mihile.github.io/sony-light/">
+<link rel="icon" href="./icon.png">
+<link rel="stylesheet" href="./style.css">
+<meta property="og:title" content="Enable LE Audio (LC3) on Sony WF-1000XM4 | Sony Light">
+<meta property="og:description" content="Set up Bluetooth LE Audio on Sony WF-1000XM4 with Sony Light for Android and Windows. Tested with stock firmware 2.3.1 and 48 kHz LC3 on both earbuds.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://mihile.github.io/sony-light/">
+<meta property="og:image" content="https://mihile.github.io/sony-light/icon.png">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebPage","name":"Enable LE Audio (LC3) on Sony WF-1000XM4 | Sony Light","url":"https://mihile.github.io/sony-light/","inLanguage":"en","description":"Set up Bluetooth LE Audio on Sony WF-1000XM4 with Sony Light for Android and Windows. Tested with stock firmware 2.3.1 and 48 kHz LC3 on both earbuds.","about":{"@type":"SoftwareApplication","name":"Sony Light","operatingSystem":["Windows","Android"],"applicationCategory":"UtilitiesApplication","url":"https://github.com/mihile/sony-light"}}</script>
+</head>
+<body>
+<header><a class="brand" href="./"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 13v6m6-11v16m7-21v26m7-19v12m6-9v6" stroke="#c1fb79" stroke-width="3" stroke-linecap="round"/></svg>Sony Light</a>
+<nav><a href="ko/" lang="ko">한국어</a><a href="https://github.com/mihile/sony-light">GitHub ↗</a></nav></header>
+<main>
+<section class="hero"><div>
+<small>ANDROID &nbsp; / &nbsp; WINDOWS</small>
+<h1>Sony WF-1000XM4<span>Enable LE Audio</span></h1>
+<p>Play 48 kHz LC3 audio on both earbuds with Sony Light. Enable the hidden Bluetooth LE Audio setting on stock firmware 2.3.1 without flashing your earbuds.</p>
+<div class="links"><a href="#setup">Set up LC3 ↓</a><a href="https://github.com/mihile/sony-light#build-and-run">Build from source ↗</a></div>
+</div><img src="./xm4.svg" width="560" height="450" style="height:auto" alt="Illustration of the two WF-1000XM4 earbuds"></section>
+<section id="setup"><h2>How to enable LC3 on WF-1000XM4</h2><div class="grid">
+<article><span class="num">01</span><h3>Start with Classic Bluetooth</h3><p>Use a phone or PC with LE Audio support. <a href="https://github.com/mihile/sony-light#build-and-run">Build Sony Light from source</a>, wear both earbuds and connect them over Classic Bluetooth. Select WF-1000XM4 and choose Control (제어하기).</p></article>
+<article><span class="num">02</span><h3>Enable LE Audio</h3><p>Open Connection (연결) and turn on LE 오디오 (LC3). Accept the pairing prompts. If pairing stalls, select LE 오디오 페어링 모드. In Bluetooth settings pair WF-1000XM4(LE Audio)_R first, then _L if needed.</p></article>
+<article><span class="num">03</span><h3>Check playback</h3><p>Select LE 오디오로 연결 if needed. Play audio, check for LC3 in Sony Light and listen to each earbud. A paired device alone does not confirm LC3 playback.</p></article>
+</div></section>
+<section><h2>Compatibility and troubleshooting</h2>
+<details><summary>Does this require a firmware update?</summary><p>Sony Light uses a setting already present in stock firmware 2.3.1. No flashing is required. This is an unofficial project. Other firmware versions and Bluetooth adapters may behave differently. <a href="https://github.com/mihile/sony-light#about-wf-1000xm4-le-audio-lc3">See the protocol tests</a>.</p></details>
+<details><summary>What do I need on Windows 11?</summary><p>Check whether your PC offers “Use LE Audio when available” in Bluetooth settings. Enable it before pairing. Support depends on the adapter and driver. Sony Light cannot add LE Audio to an unsupported PC.</p></details>
+<details><summary>What if voices sound doubled on Android?</summary><p>Shizuku is optional for basic pairing. On a Galaxy S25 Edge running Android 17, the optional 7.5 ms codec setting with automatic Low Latency reduced distortion in a listening test. Turn off the codec switch before disabling Shizuku to restore the default. <a href="https://github.com/mihile/sony-light/blob/main/docs/wf1000xm4-lc3-75ms-20261225.md">Read the listening notes</a>.</p></details>
+<details><summary>How do I get ANC and EQ controls back?</summary><p>In Connection, choose 일반 블루투스로 연결 to return to Classic Bluetooth. App control of ANC and EQ is limited during LC3 streaming. Earbud touch controls still work. Plan to use Classic for standard multipoint.</p></details>
+</section>
+</main>
+<footer><span>Independent open-source project. Unaffiliated with Sony.</span><a href="https://github.com/mihile/sony-light/issues">Report an issue ↗</a></footer>
+</body></html>

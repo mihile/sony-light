@@ -1,4 +1,4 @@
-# Sony Light
+# Sony Light — 소니 WF-1000XM4 LE 오디오(LC3) 활성화
 
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-egui%200.31-blue)](https://github.com/emilk/egui)
@@ -7,7 +7,15 @@
 
 [English](README.md) | **한국어**
 
-Windows와 Android에서 Rust(`sony-mdr-core` + 공유 `egui` UI)로 동작하는 경량 **Sony | Sound Connect** 대체 앱이자, **WF-1000XM4 (FW 2.3.1)의 숨겨진 LE Audio (LC3)** 패킷 실기 연구 기록입니다.
+Sony Light는 Windows와 Android에서 **소니 WF-1000XM4의 LE Audio(LC3)** 를 활성화하는 비공식 오픈 소스 앱입니다. 순정 펌웨어 2.3.1에서 펌웨어 개조 없이 양쪽 이어버드로 48 kHz LC3 재생을 확인했습니다. 폰이나 PC도 LE 오디오를 지원해야 합니다.
+
+[한국어 설정 가이드](https://mihile.github.io/sony-light/ko/) · [빌드 및 실행](#빌드-및-실행) · [실기 검증 기록](#about-wf-1000xm4-le-audio-lc3)
+
+## WF-1000XM4에서 LE 오디오 켜기
+
+1. 양쪽 이어버드를 착용하고 일반 블루투스로 연결한 뒤 Sony Light에서 **제어하기**를 누릅니다.
+2. **연결 → LE 오디오 (LC3)** 를 켜고 페어링 요청을 승인합니다. 자동 연결이 안 되면 [수동 페어링 안내](https://mihile.github.io/sony-light/ko/#setup)를 확인하세요.
+3. 음악을 재생하면서 **LC3 표시**와 **좌우 소리**를 모두 확인하세요. 기본 페어링에는 Shizuku가 필요 없습니다.
 
 ## 주요 기능
 
@@ -17,7 +25,7 @@ Windows와 Android에서 Rust(`sony-mdr-core` + 공유 `egui` UI)로 동작하�
 - **시스템**: 착용 감지, 자동 전원 끄기, 좌/우 터치 프리셋·주변 사운드 전환 모드, 전원 끄기
 - **플랫폼**: Windows 트레이·전역 단축키·Alternative A2DP Driver 코덱 전환 / Android LE Audio 좌우 자동 복구
 
-## Android에서 WF-1000XM4 사용하기 · 7.5 ms LC3
+## 선택 사항 · Android에서 7.5 ms LC3 사용하기
 
 재생을 다시 시작할 때 목소리가 겹쳐 들리거나 소리가 깨진다면 **저지연과 7.5 ms LC3를 함께** 사용해 보세요. 갤럭시 S25 Edge(Android 17)와 WF-1000XM4(펌웨어 2.3.1)로 비교 청취했을 때, **끄면 약 3번 중 1번 왜곡이 들렸고 켰을 때는 한 번도 들리지 않았습니다.** 전체 시도 횟수는 기록하지 않았습니다.
 
@@ -70,7 +78,7 @@ adb install -r android\app\build\outputs\apk\debug\app-debug.apk
 
 ---
 
-# About WF-1000XM4 LE Audio (LC3)
+## About WF-1000XM4 LE Audio (LC3)
 
 순정 **WF-1000XM4 (FW 2.3.1)** 는 UI에 LE Audio 옵션이 없지만, 숨겨진 **Table 1 `LEA_*` 패킷**으로 양쪽 48 kHz LC3 스트리밍과 수동 터치 없는 LE 페어링 진입이 가능합니다. 단, **활성 LC3와 Classic RFCOMM은 동시 유지가 불가**하며 순수 BLE GATT 제어 서비스도 없습니다.
 

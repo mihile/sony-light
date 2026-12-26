@@ -1,4 +1,4 @@
-# Sony Light
+# Sony Light — Enable LE Audio (LC3) on Sony WF-1000XM4
 
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
 [![UI](https://img.shields.io/badge/UI-egui%200.31-blue)](https://github.com/emilk/egui)
@@ -7,7 +7,15 @@
 
 **English** | [한국어](README.ko.md)
 
-Lightweight **Sony | Sound Connect** alternative written in Rust (`sony-mdr-core` + shared `egui` UI) for Windows and Android, plus live hardware research on undocumented **WF-1000XM4 (FW 2.3.1) LE Audio (LC3)** packets.
+Sony Light is an unofficial open-source app for Windows and Android that enables **Bluetooth LE Audio (LC3) on Sony WF-1000XM4**. We verified 48 kHz LC3 playback on both earbuds with stock firmware 2.3.1. No firmware modification is needed. Your phone or PC must support LE Audio.
+
+[Setup guide](https://mihile.github.io/sony-light/) · [Build and run](#build-and-run) · [Hardware test results](#about-wf-1000xm4-le-audio-lc3)
+
+## How to enable LE Audio on WF-1000XM4
+
+1. Wear both earbuds, connect over Classic Bluetooth and select **Control** in Sony Light.
+2. Open **Connection → LE Audio (LC3)** and accept the pairing prompts. If pairing stalls, follow the [manual pairing steps](https://mihile.github.io/sony-light/#setup).
+3. Play music, check for **LC3** in Sony Light and listen for sound in **both earbuds**. Basic pairing works without Shizuku.
 
 ## Features
 
@@ -17,7 +25,7 @@ Lightweight **Sony | Sound Connect** alternative written in Rust (`sony-mdr-core
 - **System**: Wear detection, auto power-off, L/R touch presets & ambient cycle, power off
 - **Platform**: Windows tray, global hotkeys, Alternative A2DP Driver codec switch / Android stereo LE Audio recovery
 
-## WF-1000XM4 on Android · 7.5 ms LC3
+## Optional 7.5 ms LC3 on Android
 
 If voices sound doubled or distorted after playback resumes, try **7.5 ms LC3 with Low Latency**. On a Galaxy S25 Edge (Android 17) with WF-1000XM4 firmware 2.3.1, the listener heard distortion **roughly once in three tries with the option off** and **none with it on**. The total number of trials was not recorded.
 
@@ -70,7 +78,7 @@ adb install -r android\app\build\outputs\apk\debug\app-debug.apk
 
 ---
 
-# About WF-1000XM4 LE Audio (LC3)
+## About WF-1000XM4 LE Audio (LC3)
 
 Stock **WF-1000XM4 (FW 2.3.1)** hides LE Audio in the UI, but undocumented **Table 1 `LEA_*` packets** enable dual-bud 48 kHz LC3 streaming and touch-free LE pairing. However, **active LC3 and Classic RFCOMM cannot coexist**, and there is no pure BLE GATT control service.
 
