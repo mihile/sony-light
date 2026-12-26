@@ -37,6 +37,22 @@ class StreamHealthTest {
         assertTrue(parse(dump(on,on))!!.stereo)
         assertNull(parse(dump(off,off))?.missing)
     }
+    @Test fun staleJavaConnectedRequiresMissingNativeHandleAndLivePeer() {
+        val one = dump(on, off).replace("2 connected", "1 connected")
+            .replace("aa:02]: CONNECTED (0x01), Encrypted",
+                "aa:02]: CONNECTING_AUTOCONNECT (0x07), Unecrypted, conn_id: -1, acl_handle: 65535, mtu: 0")
+        val health = parse(one)!!
+        assertEquals(right.address, health.absentLink)
+        assertEquals(right.address, health.missing)
+        assertNull(parse(one.replace("65535, mtu", "14, mtu")))
+        assertNull(parse(one.replace("MEDIA", "CONVERSATIONAL")))
+        assertNull(parse(one.replace(on, off)))
+        assertNull(parse(one.replace("1 connected", "2 connected")))
+        val policy = StreamPolicy()
+        assertNull(policy.observe(0, parse(dump(on,off))))
+        assertNull(policy.observe(4000, health))
+        assertEquals(right.address, policy.observe(8000, health))
+    }
     @Test fun staleHistoryWrongDeviceOrGroup() {
         assertNull(parse(dump().replace("Active Groups:", "History:")))
         assertNull(parse(dump().replace("aa:01", "ab:01")))

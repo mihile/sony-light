@@ -116,6 +116,7 @@ pub struct MdrSession {
     handshake_deadline: Option<Instant>,
     table2_retry_at: Option<Instant>,
     check_saved_lock: bool,
+    interrupted_lock: bool,
     persisted_locked_mac: Option<String>,
     local_bt_mac: Option<String>,
     consecutive_ack_timeouts: u8,
@@ -165,6 +166,7 @@ impl MdrSession {
             handshake_deadline: None,
             table2_retry_at: None,
             check_saved_lock: false,
+            interrupted_lock: false,
             persisted_locked_mac: None,
             local_bt_mac: None,
             consecutive_ack_timeouts: 0,
@@ -204,6 +206,7 @@ impl MdrSession {
 
     /// Inject the persisted locked playback device MAC (survives app restarts & reconnects).
     pub fn set_persisted_locked_mac(&mut self, mac: Option<String>) {
+        self.interrupted_lock = false;
         self.partial_lock = None;
         self.takeover_probe = None;
         self.persisted_locked_mac = mac.clone();
@@ -220,6 +223,26 @@ impl MdrSession {
 
     pub fn is_idle(&self) -> bool {
         self.in_flight.is_none() && self.tx_queue.is_empty()
+    }
+
+    /// Only an existing primary XM6 session with a saved target may monitor
+    /// playback changes. Never claim another host's control connection.
+    pub fn monitors_xm6_lock(&self) -> bool {
+        self.state.connected && self.is_xm6() && !self.secondary_ble
+            && self.state.protocol == ProtocolVersion::V2
+            && self.state.multipoint.supported
+            && self.state.multipoint.locked_playback_mac.is_some()
+    }
+
+    /// The Android background read normally blocks for 5 seconds. The
+    /// takeover confirmation expires in 2 seconds, even with an empty TX queue.
+    pub fn lock_timer_pending(&self) -> bool {
+        self.takeover_probe.is_some()
+            || matches!(self.partial_lock, Some(PartialLock::RecheckAt(_)))
+            || self.pending_lock_after_switch.is_some()
+            || self.pending_lock_verify.is_some()
+            || self.pending_switch_verify.is_some()
+            || self.pending_reconnect.is_some()
     }
 
     fn enqueue_hw_lock(&mut self, locked: bool) {
@@ -251,6 +274,7 @@ impl MdrSession {
     }
 
     pub fn reset(&mut self) {
+        self.interrupted_lock = false;
         self.partial_lock = None;
         self.takeover_probe = None;
         self.state = DeviceState::default();
@@ -306,9 +330,14 @@ impl MdrSession {
     }
 
     pub fn set_secondary_ble(&mut self, secondary: bool) {
+        self.interrupted_lock = false;
         self.partial_lock = None;
         self.takeover_probe = None;
         self.secondary_ble = secondary;
+    }
+
+    pub fn note_lock_timeout(&mut self) {
+        self.interrupted_lock = self.ble && !self.secondary_ble && self.check_saved_lock;
     }
 
     /// Pause idle BLE status polling while the mobile UI is backgrounded, and
@@ -391,6 +420,7 @@ impl MdrSession {
     /// The peer is the other endpoint of the same pair. Renew only the
     /// transport sequence, retaining capabilities, playback lock and timers.
     pub fn rebind_xm6(&mut self, secondary: bool) -> Vec<Vec<u8>> {
+        self.interrupted_lock = false;
         self.partial_lock = None;
         self.takeover_probe = None;
         self.secondary_ble = secondary;
@@ -542,6 +572,7 @@ impl MdrSession {
             | DeviceAction::MultipointSwitchPlayback(_) | DeviceAction::MultipointForceSwitch { .. }
             | DeviceAction::MultipointDisconnect(_))
         {
+            self.interrupted_lock = false;
             self.partial_lock = None;
             self.takeover_probe = None;
         }
@@ -1741,6 +1772,7 @@ impl MdrSession {
                                 && was_locked_connected
                             {
                                 if self.is_xm6() && self.state.multipoint.music_hand_over_supported {
+                                    self.interrupted_lock = false;
                                     // The same notification also occurs when only source
                                     // keeping resets. Check handover before forgetting the lock.
                                     self.check_saved_lock = true;
@@ -1945,6 +1977,15 @@ impl MdrSession {
             && !mp.music_hand_over_enabled && self.pending_lock_verify.is_none()
         {
             self.check_saved_lock = true;
+        }
+        // A confirmed link timeout can reset both flags. On manual re-entry
+        // restore only an already active target, never switch away from a peer.
+        if self.check_saved_lock && std::mem::take(&mut self.interrupted_lock)
+            && xm6 && mp.music_hand_over_supported && mp.source_switch_enabled
+            && mp.music_hand_over_enabled && active.is_some_and(|d| d.mac == lock_mac)
+        {
+            log::info!("XM6: restoring active target after LE timeout");
+            self.check_saved_lock = false;
         }
         if self.check_saved_lock && xm6 && mp.music_hand_over_supported && !mp.hardware_locked() {
             if mp.source_switch_enabled && mp.music_hand_over_enabled {
@@ -2756,6 +2797,28 @@ mod xm6_tests {
         assert_eq!(tx.len(), 1);
         assert!(s.in_flight.as_ref().unwrap().packet.payload.starts_with(&[0x3C, 0x01]));
         assert!(s.tx_queue.iter().all(|p| !is_idle_status_read(p)));
+    }
+
+    #[test]
+    fn xm6_background_lock_has_short_deadlines_only_during_verification() {
+        let mut s = locked_xm6_gap();
+        s.state.multipoint.supported = true;
+        s.set_background(true);
+        assert!(s.monitors_xm6_lock());
+        assert!(s.is_idle() && s.lock_timer_pending());
+        s.takeover_probe.as_mut().unwrap().1 -= Duration::from_millis(400);
+        assert_eq!(s.poll_timeout().len(), 1);
+        assert_eq!(s.in_flight.as_ref().unwrap().packet.payload[0], 0x36);
+        s.state.multipoint.devices[0].is_playback_device = false;
+        s.state.multipoint.devices[1].is_playback_device = true;
+        s.enforce_locked_device_if_needed(true);
+        assert!(!s.lock_timer_pending());
+        assert!(s.tx_queue.is_empty());
+        s.set_secondary_ble(true);
+        assert!(!s.monitors_xm6_lock());
+        s.set_secondary_ble(false);
+        s.set_persisted_locked_mac(None);
+        assert!(!s.monitors_xm6_lock());
     }
 
     #[test]

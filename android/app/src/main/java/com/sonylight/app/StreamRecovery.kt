@@ -26,7 +26,8 @@ internal class StreamRecovery(
     private val context: Context,
     private val worker: Handler,
     private val audio: AudioManager,
-    private val refresh: () -> Unit
+    private val refresh: () -> Unit,
+    private val connectMissing: (BluetoothDevice) -> Unit
 ) {
     private val prefs = context.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE)
     private val policy = StreamPolicy()
@@ -225,6 +226,17 @@ internal class StreamRecovery(
             !associated(missing) -> "한쪽 소리 끊김 감지 · 기기 연동 필요"
             coolingDown -> "연속 재연결 방지 중"
             else -> "한쪽 소리 끊김 확인 중"
+        }
+        if (target != null && !coolingDown && health?.absentLink == target) {
+            val bud = devices.singleOrNull { it.address == target } ?: return
+            policy.markAttempted(target)
+            prefs.edit().putLong("stream_attempt", time).apply()
+            status = "끊어진 이어버드 연결 복구 중"
+            Log.i(TAG, "Missing native LE link, requesting only ${target.takeLast(5)}")
+            connectMissing(bud)
+            nextCheck = time + 6000
+            worker.postDelayed(check, 6000)
+            return
         }
         if (target != null && !coolingDown && associated(target) && supported()) {
             if (reconnect(target, true)) return

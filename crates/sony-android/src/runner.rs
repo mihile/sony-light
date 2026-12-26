@@ -184,6 +184,16 @@ impl<B: SonyBackend> AndroidRunner<B> {
     fn update_control_flow(&mut self, event_loop: &ActiveEventLoop) {
         if self.suspended || self.app.backend_mut().is_backgrounded() {
             self.next_repaint = None;
+            // winit 0.30 does not translate MainEvent::Destroy to CloseRequested.
+            // The Destroy command still drives a NewEvents iteration while paused.
+            // Return from android_main so NativeActivity can finish on the UI thread.
+            if crate::bt_android::is_activity_destroying() {
+                if !event_loop.exiting() {
+                    log::info!("NativeActivity destroy requested, exiting event loop");
+                    event_loop.exit();
+                }
+                return;
+            }
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }

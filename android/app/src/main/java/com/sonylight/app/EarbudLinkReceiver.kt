@@ -60,6 +60,18 @@ class EarbudLinkReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (Build.VERSION.SDK_INT < 33 || !allowed(context)) return
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            // Updating the APK also kills the playback callback. Resume the
+            // existing monitor without opening the UI or taking MDR control.
+            if (context.getSystemService(AudioManager::class.java).isMusicActive &&
+                context.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE)
+                    .getBoolean("stream_recovery", true)) {
+                start(context).refresh()
+                val pending = goAsync()
+                Handler(context.mainLooper).postDelayed({ pending.finish() }, 8500)
+            }
+            return
+        }
         if (intent.action != BluetoothDevice.ACTION_ACL_CONNECTED &&
             intent.action != BluetoothDevice.ACTION_ACL_DISCONNECTED) return
         if (intent.getIntExtra(BluetoothDevice.EXTRA_TRANSPORT, BluetoothDevice.TRANSPORT_AUTO)
@@ -98,11 +110,13 @@ private class StereoMonitor(private val context: Context) {
     private val adapter = context.getSystemService(BluetoothManager::class.java).adapter
     private val media = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
     private val policy = StereoRecovery()
-    val streams = StreamRecovery(context, worker, audio, ::refresh)
+    val streams = StreamRecovery(context, worker, audio, ::refresh) { connectMissing(it, true) }
     @Volatile var profile: BluetoothLeAudio? = null
         private set
     private var probe: BluetoothGatt? = null
+    private var nativeProbe = false
     private var lastSummary = ""
+    private var lastPlaying: Boolean? = null
     private val inspect = Runnable {
         try {
             checkPair()
@@ -178,6 +192,10 @@ private class StereoMonitor(private val context: Context) {
         }
         val routed = phoneRoute()
         val playing = routed && audio.mode == AudioManager.MODE_NORMAL && audio.isMusicActive
+        if (lastPlaying != playing) {
+            lastPlaying = playing
+            if (audio.mode == AudioManager.MODE_NORMAL) Xm6LockService.playbackChanged()
+        }
         val charging = BluetoothBridge.budCharging &&
             pair.any { it.address == BluetoothBridge.getConnectedMac() }
         val summary = "group=${pair.map { it.group }} LE=${pair.map { it.connected }} " +
@@ -192,7 +210,7 @@ private class StereoMonitor(private val context: Context) {
         val decision = policy.observe(SystemClock.elapsedRealtime(), pair, playing && !streams.busy, charging)
         worker.removeCallbacks(inspect)
         decision.checkAfterMs?.let { worker.postDelayed(inspect, it) }
-        if (!playing || charging || pair.all { it.connected == true } ||
+        if (!playing || charging || (!nativeProbe && pair.all { it.connected == true }) ||
             pair.all { it.connected == false }) closeProbe()
         val target = devices.singleOrNull { it.address == decision.target } ?: return
         connectMissing(target)
@@ -201,8 +219,9 @@ private class StereoMonitor(private val context: Context) {
     // A temporary, separate GATT client brings up only the missing LE link. Android's
     // bonded LE Audio client can then join it to the stream. Do not subscribe to MDR,
     // write a characteristic, toggle LE Audio or disconnect the working bud.
-    private fun connectMissing(target: BluetoothDevice) {
+    private fun connectMissing(target: BluetoothDevice, native: Boolean = false) {
         closeProbe()
+        nativeProbe = native
         Log.i(TAG, "Requesting missing LE link …${target.address.takeLast(5)}")
         probe = target.connectGatt(context, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
@@ -219,6 +238,7 @@ private class StereoMonitor(private val context: Context) {
     }
 
     private fun closeProbe() {
+        nativeProbe = false
         worker.removeCallbacks(timeout)
         val old = probe ?: return
         probe = null

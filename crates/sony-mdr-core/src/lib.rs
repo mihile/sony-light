@@ -599,6 +599,23 @@ mod tests {
     }
 
     #[test]
+    fn xm6_timeout_relocks_only_an_already_selected_target_after_manual_control() {
+        for active in [1, 2] {
+            let mut s = MdrSession::new();
+            let mut dev = VirtualSonyDevice::new_wf1000xm6();
+            dev.model_name = "WF-1000XM6".into();
+            dev.playback_device_id = active;
+            s.set_persisted_locked_mac(Some(dev.devices[1].0.clone()));
+            let init = s.start_handshake("Android BLE GATT");
+            s.note_lock_timeout();
+            exchange(&mut s, &mut dev, init);
+            assert_eq!(dev.playback_device_id, active);
+            assert_eq!(s.state.multipoint.hardware_locked(), active == 2);
+            assert_eq!(s.state.multipoint.locked_playback_mac.is_some(), active == 2);
+        }
+    }
+
+    #[test]
     fn xm6_restart_does_not_restore_a_lock_released_by_the_other_host() {
         for active in [1, 2] {
             let mut s = MdrSession::new();

@@ -9,6 +9,8 @@ use sony_mdr_core::*;
 use sony_ui::SonyBackend;
 use crate::codec::Standby;
 
+pub(crate) use jni_bridge::is_activity_destroying;
+
 mod jni_bridge {
     use super::*;
     use android_activity::AndroidApp;
@@ -77,6 +79,14 @@ mod jni_bridge {
             .map_err(|e| format!("JNI local frame 실패: {e}"))?
     }
 
+    pub fn is_activity_destroying() -> bool {
+        with_bridge(|env, cls| {
+            env.call_static_method(cls, "isActivityDestroying", "()Z", &[])
+                .and_then(|v| v.z())
+                .map_err(|e| e.to_string())
+        }).unwrap_or(false)
+    }
+
     pub fn is_app_in_foreground() -> bool {
         with_bridge(|env, cls| {
             env.call_static_method(cls, "isAppInForeground", "()Z", &[])
@@ -84,6 +94,34 @@ mod jni_bridge {
                 .map_err(|e| e.to_string())
         })
         .unwrap_or(true)
+    }
+
+    pub fn set_xm6_monitor(enabled: bool) {
+        if let Err(e) = with_bridge(|env, cls| {
+            env.call_static_method(cls, "setXm6Monitor", "(Z)V", &[JValue::Bool(enabled.into())])
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }) {
+            log::warn!("XM6 lock monitor unavailable: {e}");
+        }
+    }
+
+    pub fn take_timed_out_lock(address: &str) -> bool {
+        with_bridge(|env, cls| {
+            let addr = env.new_string(address).map_err(|e| e.to_string())?;
+            env.call_static_method(cls, "takeTimedOutLock", "(Ljava/lang/String;)Z",
+                &[JValue::Object(&addr)])
+                .and_then(|v| v.z())
+                .map_err(|e| e.to_string())
+        }).unwrap_or(false)
+    }
+
+    pub fn take_lock_refresh() -> bool {
+        with_bridge(|env, cls| {
+            env.call_static_method(cls, "takeLockRefresh", "()Z", &[])
+                .and_then(|v| v.z())
+                .map_err(|e| e.to_string())
+        }).unwrap_or(false)
     }
 
     pub fn wake_reader() {
@@ -1651,6 +1689,9 @@ impl SonyBackend for AndroidBackend {
                     session.set_persisted_locked_mac(jni_bridge::get_locked_mac(&mac));
                     let packets = session.start_handshake(&label);
                     session.set_secondary_ble(on_sibling);
+                    if !on_sibling && label.contains("BLE") && jni_bridge::take_timed_out_lock(&mac) {
+                        session.note_lock_timeout();
+                    }
                     packets
                 };
                 if session.state.model_name.is_empty() {
@@ -1674,6 +1715,7 @@ impl SonyBackend for AndroidBackend {
                 }
 
                 if link_lost_reason.is_none() {
+                    let mut monitoring = false;
                     let mut was_bg = !jni_bridge::is_app_in_foreground();
                     if was_bg {
                         let _ = session.set_background(true);
@@ -1695,6 +1737,23 @@ impl SonyBackend for AndroidBackend {
                             if !bg {
                                 codec_poll = None;
                             }
+                        }
+                        let watch_lock = session.monitors_xm6_lock();
+                        if watch_lock != monitoring {
+                            monitoring = watch_lock;
+                            jni_bridge::set_xm6_monitor(monitoring);
+                        }
+                        if monitoring && bg && session.is_idle() && !session.lock_timer_pending()
+                            && jni_bridge::take_lock_refresh()
+                        {
+                            log::info!("XM6 background playback event, checking source and lock");
+                            for pkt in session.apply_action(DeviceAction::RefreshMultipoint) {
+                                if let Err(e) = jni_bridge::write_bytes(&pkt) {
+                                    link_lost_reason = Some((e, false));
+                                    break;
+                                }
+                            }
+                            if link_lost_reason.is_some() { break; }
                         }
                         let poll_interval = Duration::from_secs(5);
                         if !bg && (xm4_classic || xm6) && codec_poll.is_none_or(|t: Instant| t.elapsed() >= poll_interval) {
@@ -1790,6 +1849,7 @@ impl SonyBackend for AndroidBackend {
                                     on_sibling =
                                         !jni_bridge::connected_mac().eq_ignore_ascii_case(&mac);
                                     let packets = session.rebind_xm6(on_sibling);
+                                    monitoring = false;
                                     reported_charging = None;
                                     evt_tx.publish(&session.state);
                                     for packet in packets {
@@ -1807,6 +1867,7 @@ impl SonyBackend for AndroidBackend {
                         }
 
                         let wait_ms = if !session.is_idle()
+                            || session.lock_timer_pending()
                             || session.state.protocol == ProtocolVersion::Unknown
                             || session.state.le_audio_pending.is_some()
                             || session.state.multipoint.route_control == RouteControl::Checking

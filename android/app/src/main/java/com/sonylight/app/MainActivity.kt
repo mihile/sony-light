@@ -100,10 +100,15 @@ class MainActivity : NativeActivity() {
     }
 
     override fun onDestroy() {
+        val started = android.os.SystemClock.elapsedRealtime()
         if (current.get() === this) current.clear()
+        // NativeActivity waits for android_main to return. Set the flag
+        // before super sends Destroy, even when the surface is suspended.
+        BluetoothBridge.beginActivityDestroy()
         BluetoothBridge.closeLeBridgeMonitor()
         BluetoothBridge.disconnect()
         super.onDestroy()
+        android.util.Log.i("SonyLight", "NativeActivity teardown completed in ${android.os.SystemClock.elapsedRealtime() - started}ms")
         // winit/eframe cannot recreate its EventLoop in the same Android process after NativeActivity teardown.
         // Exit cleanly when finishing so the next launch always starts with a fresh EventLoop and BLE session.
         if (isFinishing) {

@@ -118,8 +118,29 @@ object BluetoothBridge {
     private val bleRxQueue = ConcurrentLinkedQueue<ByteArray>()
     private val lock = Any()
     private val rxSignal = Object()
+    // One-shot exception for an established, locked GATT link that timed out.
+    // Only used on the next manual connection, never to take control itself.
+    private data class LostLock(val headset: String, val target: String, val at: Long)
+    private val lostLock = AtomicReference<LostLock?>(null)
+
+    @JvmStatic
+    fun takeTimedOutLock(headset: String): Boolean {
+        val lost = lostLock.getAndSet(null) ?: return false
+        return headset.equals(lost.headset, true) &&
+            SystemClock.elapsedRealtime() - lost.at in 0L..120_000L &&
+            getLockedPlaybackMac(headset).equals(lost.target, true)
+    }
     @Volatile private var wakePending: Boolean = false
     @Volatile private var appInForeground: Boolean = true
+    @Volatile private var activityDestroying = false
+
+    @JvmStatic
+    fun isActivityDestroying(): Boolean = activityDestroying
+
+    fun beginActivityDestroy() {
+        activityDestroying = true
+        appInForeground = false
+    }
 
     @JvmStatic
     fun isAppInForeground(): Boolean = appInForeground
@@ -127,8 +148,18 @@ object BluetoothBridge {
     @JvmStatic
     fun setAppForeground(foreground: Boolean) {
         appInForeground = foreground
+        if (foreground) appContext?.let { Xm6LockService.onForeground(it) }
+        else Xm6LockService.playbackChanged()
         wakeReader()
     }
+
+    @JvmStatic
+    fun setXm6Monitor(enabled: Boolean) {
+        appContext?.let { Xm6LockService.setEnabled(it, enabled) }
+    }
+
+    @JvmStatic
+    fun takeLockRefresh(): Boolean = Xm6LockService.takeRefresh()
 
     @JvmStatic
     fun wakeReader() {
@@ -224,6 +255,7 @@ object BluetoothBridge {
     }.getOrDefault("")
 
     fun init(context: Context) {
+        activityDestroying = false
         appContext = context.applicationContext
         runCatching { adapter()?.getProfileProxy(context.applicationContext, a2dpListener, BluetoothProfile.A2DP) }
         ShizukuCodec.init(context.applicationContext) { wakeReader() }
@@ -295,6 +327,7 @@ object BluetoothBridge {
 
     @JvmStatic
     fun setLockedPlaybackMac(headset: String, mac: String) {
+        lostLock.set(null)
         val ctx = appContext ?: return
         try {
             val prefs = ctx.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE)
@@ -1123,6 +1156,14 @@ object BluetoothBridge {
                     }
                 } else {
                     Log.i(TAG, "GATT disconnected from ${device.address} status=$status state=$newState")
+                    if (status == 8 && gattConnected && connectedMac == device.address &&
+                        Xm6LockService.monitoring()) {
+                        val target = getLockedPlaybackMac(device.address)
+                        if (target.isNotBlank()) {
+                            lostLock.set(LostLock(device.address, target, SystemClock.elapsedRealtime()))
+                            Log.i(TAG, "Active XM6 lock interrupted by LE timeout")
+                        }
+                    }
                     gattConnected = false
                     writeLatch?.countDown()
                     mtuLatch.countDown()
@@ -1283,6 +1324,7 @@ object BluetoothBridge {
     @SuppressLint("MissingPermission")
     fun disconnect() {
         synchronized(lock) {
+            setXm6Monitor(false)
             transportEpoch++
             activeCallback = null
             connectedMac = ""

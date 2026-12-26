@@ -26,6 +26,9 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <service android:name=".Xm6LockService" android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
         <activity
             android:name=".Xm4LowLatencyArmActivity"
             android:process=":le_keep"
@@ -41,6 +44,7 @@
             <intent-filter>
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
                 <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 
