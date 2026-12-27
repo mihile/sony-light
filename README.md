@@ -9,7 +9,7 @@
 
 Sony Light is an unofficial open-source app for Windows and Android that enables **Bluetooth LE Audio (LC3) on Sony WF-1000XM4**. We verified 48 kHz LC3 playback on both earbuds with stock firmware 2.3.1. No firmware modification is needed. Your phone or PC must support LE Audio.
 
-[Setup guide](https://mihile.github.io/sony-light/) · [Build and run](#build-and-run) · [Hardware test results](#about-wf-1000xm4-le-audio-lc3)
+[Setup guide](https://mihile.github.io/sony-light/) · [Download (Releases)](https://github.com/mihile/sony-light/releases/latest) · [Build and run](#build-and-run) · [Hardware test results](#about-wf-1000xm4-le-audio-lc3)
 
 ## How to enable LE Audio on WF-1000XM4
 
@@ -35,7 +35,7 @@ If voices sound doubled or distorted after playback resumes, try **7.5 ms LC3 wi
 
 The switch requires Android 13+, a running Shizuku service and permission. To restore the default codec, **turn off the 7.5 ms switch before disabling Shizuku**. Disabling Shizuku alone leaves the phone’s codec preference in place.
 
-**Low Latency runs automatically** for the XM4, even without Shizuku. If Android prompts you to start it, tap the notification. High Reliability caused severe distortion in both ears in an earlier 7.5 ms test. Sony Light keeps the low-latency service active while the option is on and no longer disconnects a working earbud to force a particular connection order.
+**Low Latency runs automatically** for the XM4 via the companion `xm4keep` helper APK (`com.sonylight.xm4keep`), even without Shizuku — while keeping `com.sonylight.app` in `audio` category so WF-1000XM6 multipoint is unaffected. Install both APKs and grant Nearby devices (`BLUETOOTH_CONNECT`) permission to `xm4keep`. If Android prompts you to start it, tap the notification. High Reliability caused severe distortion in both ears in an earlier 7.5 ms test. Sony Light keeps the low-latency service active while the option is on and no longer disconnects a working earbud to force a particular connection order.
 
 [Listening comparison, earlier measurements and verification steps](docs/wf1000xm4-lc3-75ms-20261225.md)
 
@@ -47,10 +47,15 @@ crates/
   sony-ui/         # Shared egui UI (Windows & Android)
   sony-desktop/    # Win32 RFCOMM, WinRT LE monitor, tray, hotkeys
   sony-android/    # Android cdylib (eframe + JNI)
-android/           # Minimal Kotlin RFCOMM / LE recovery bridge
+  android/app/     # Minimal Kotlin RFCOMM / LE recovery bridge
+  android/xm4keep/ # Dedicated CATEGORY_GAME helper APK for XM4 Low Latency
 firmware/          # Offline ARM/Unicorn lab (no Sony firmware binaries)
 docs/              # LE Audio experiments, measurements and test reports
 ```
+
+## Download or Build
+
+Pre-built binaries (`sony-light.exe`, `sony-light-android-arm64.apk`, and `sony-light-xm4keep.apk`) are available on [GitHub Releases](https://github.com/mihile/sony-light/releases/latest).
 
 ## Build and Run
 
@@ -63,6 +68,9 @@ cargo build -p sony-desktop --release   # -> target\release\sony-light.exe
 # Android (requires NDK + JDK)
 .\build-android.ps1
 adb install -r android\app\build\outputs\apk\debug\app-debug.apk
+# Optional helper APK for automatic WF-1000XM4 Low Latency mode:
+adb install -r android\xm4keep\build\outputs\apk\debug\xm4keep-debug.apk
+adb shell pm grant com.sonylight.xm4keep android.permission.BLUETOOTH_CONNECT
 ```
 
 ### WF-1000XM6 Notes

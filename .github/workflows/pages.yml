@@ -1,0 +1,41 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Publish site/ to gh-pages
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tmpdir=$(mktemp -d)
+          cp -a site/. "$tmpdir/"
+          git fetch origin gh-pages && git checkout -B gh-pages origin/gh-pages || git checkout --orphan gh-pages
+          git rm -rf . >/dev/null 2>&1 || true
+          cp -a "$tmpdir/." .
+          rm -rf "$tmpdir"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          git commit -m "Deploy site from ${GITHUB_SHA::7}"
+          git push origin gh-pages

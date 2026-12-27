@@ -9,7 +9,7 @@
 
 Sony Light는 Windows와 Android에서 **소니 WF-1000XM4의 LE Audio(LC3)** 를 활성화하는 비공식 오픈 소스 앱입니다. 순정 펌웨어 2.3.1에서 펌웨어 개조 없이 양쪽 이어버드로 48 kHz LC3 재생을 확인했습니다. 폰이나 PC도 LE 오디오를 지원해야 합니다.
 
-[한국어 설정 가이드](https://mihile.github.io/sony-light/ko/) · [빌드 및 실행](#빌드-및-실행) · [실기 검증 기록](#about-wf-1000xm4-le-audio-lc3)
+[한국어 설정 가이드](https://mihile.github.io/sony-light/ko/) · [다운로드 (Releases)](https://github.com/mihile/sony-light/releases/latest) · [빌드 및 실행](#빌드-및-실행) · [실기 검증 기록](#about-wf-1000xm4-le-audio-lc3)
 
 ## WF-1000XM4에서 LE 오디오 켜기
 
@@ -35,7 +35,7 @@ Sony Light는 Windows와 Android에서 **소니 WF-1000XM4의 LE Audio(LC3)** �
 
 Android 13 이상에서 Shizuku 서비스가 실행 중이고 권한을 승인해야 스위치를 사용할 수 있습니다. 기본 코덱으로 돌아가려면 **Shizuku 사용을 끄기 전에 7.5ms 스위치부터 끄세요.** Shizuku만 끄면 휴대폰에 저장된 코덱 설정은 유지됩니다.
 
-XM4에서는 Shizuku 없이도 **저지연 모드가 자동으로 동작합니다.** 시작을 요청하는 알림이 뜨면 눌러 주세요. 앞선 실험에서 고신뢰도와 7.5 ms를 함께 사용하자 양쪽 모두 심하게 깨졌습니다. 이제 7.5 ms를 켜면 저지연 서비스를 유지하고, 좌우 연결 순서를 맞추려고 이미 연결된 이어버드를 끊지 않습니다.
+XM4에서는 Shizuku 없이도 전용 도우미 APK(`com.sonylight.xm4keep`)를 통해 **저지연 모드가 자동으로 동작합니다**(메인 앱은 `audio` 카테고리를 유지해 WF-1000XM6 멀티포인트에 영향을 주지 않습니다). 메인 앱과 `xm4keep` APK를 함께 설치하고 `xm4keep`에 ‘근처 기기’(`BLUETOOTH_CONNECT`) 권한을 허용해 주세요. 시작을 요청하는 알림이 뜨면 눌러 주세요. 앞선 실험에서 고신뢰도와 7.5 ms를 함께 사용하자 양쪽 모두 심하게 깨졌습니다. 이제 7.5 ms를 켜면 저지연 서비스를 유지하고, 좌우 연결 순서를 맞추려고 이미 연결된 이어버드를 끊지 않습니다.
 
 [비교 청취 결과와 이전 측정값, 검증 방법](docs/wf1000xm4-lc3-75ms-20261225.ko.md)
 
@@ -47,10 +47,15 @@ crates/
   sony-ui/         # Windows/Android 공유 egui UI
   sony-desktop/    # Win32 RFCOMM, WinRT LE 감시, 트레이, 단축키
   sony-android/    # Android cdylib (eframe + JNI)
-android/           # 최소 Kotlin RFCOMM / LE 복구 브릿지
+  android/app/     # 최소 Kotlin RFCOMM / LE 복구 브릿지
+  android/xm4keep/ # XM4 저지연 전용 CATEGORY_GAME 도우미 APK
 firmware/          # 오프라인 ARM/Unicorn 실험 모듈 (순정 펌웨어 미포함)
 docs/              # LE 오디오 실험, 측정값과 테스트 보고서
 ```
+
+## 다운로드 또는 빌드
+
+미리 빌드된 파일(`sony-light.exe`, `sony-light-android-arm64.apk`, `sony-light-xm4keep.apk`)은 [GitHub Releases](https://github.com/mihile/sony-light/releases/latest)에서 바로 내려받을 수 있습니다.
 
 ## 빌드 및 실행
 
@@ -63,6 +68,9 @@ cargo build -p sony-desktop --release   # -> target\release\sony-light.exe
 # Android (NDK + JDK 필요)
 .\build-android.ps1
 adb install -r android\app\build\outputs\apk\debug\app-debug.apk
+# WF-1000XM4 자동 저지연용 도우미 APK (선택):
+adb install -r android\xm4keep\build\outputs\apk\debug\xm4keep-debug.apk
+adb shell pm grant com.sonylight.xm4keep android.permission.BLUETOOTH_CONNECT
 ```
 
 ### WF-1000XM6 참고
