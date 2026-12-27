@@ -23,6 +23,7 @@ h2{font-size:clamp(30px,3.1vw,44px);margin-bottom:26px}
 h3{font-size:23px;margin:14px 0}
 p,footer{color:var(--sub)}
 p a{color:#eef4eb}
+code{font:500 .9em/1.4 ui-monospace,Consolas,monospace;color:#e6ece4;background:#1a1f1c;padding:1px 5px;border-radius:5px}
 .hero p{max-width:52ch}
 small,.num{font:600 13px/1.5 ui-monospace,Consolas,monospace;letter-spacing:.08em;color:var(--a)}
 .links{margin-top:32px;flex-wrap:wrap;gap:14px 24px;font-weight:650;font-size:16px}
