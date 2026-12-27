@@ -1234,7 +1234,7 @@ fn run_android_le_audio_bridge_session(
         let poll_interval = if jni_bridge::is_app_in_foreground() {
             Duration::from_secs(3)
         } else {
-            Duration::from_secs(15)
+            Duration::from_secs(60)
         };
         let wait = poll_interval.saturating_sub(last_poll.elapsed());
         let first_cmd = if wait.is_zero() {

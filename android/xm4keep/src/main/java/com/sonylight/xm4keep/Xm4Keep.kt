@@ -48,6 +48,12 @@ internal object KeepContract {
     const val RELEASE_CONFIRM_TIMEOUT_MS = 8_000L
     const val DISCONNECT_GRACE_MS = 15_000L
     const val PENDING_CONNECT_GRACE_MS = 30_000L
+    const val STEADY_CHECK_MS = 60_000L
+    const val GRACE_CHECK_MAX_MS = 5_000L
+
+    fun nextCheckDelayMs(xm4Connected: Boolean, disconnectedForMs: Long, graceMs: Long): Long =
+        if (xm4Connected) STEADY_CHECK_MS
+        else (graceMs - disconnectedForMs).coerceIn(500L, GRACE_CHECK_MAX_MS)
 
     private val xm4LePattern = Regex("""^WF-1000XM4\s*\(LE Audio\)(?:_[LR])?$""", RegexOption.IGNORE_CASE)
 
@@ -247,9 +253,9 @@ class KeepService : Service() {
     private val checkTask = object : Runnable {
         override fun run() {
             if (stopping) return
-            evaluate()
-            if (!stopping) {
-                handler.postDelayed(this, 5000L)
+            val delay = evaluate()
+            if (!stopping && delay != null) {
+                handler.postDelayed(this, delay)
             }
         }
     }
@@ -372,17 +378,17 @@ class KeepService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun evaluate() {
-        if (stopping) return
+    private fun evaluate(): Long? {
+        if (stopping) return null
         val btEnabled = btAdapter?.isEnabled == true
         if (!btEnabled) {
             stopAndExit("bluetooth_off")
-            return
+            return null
         }
         // If BLUETOOTH_CONNECT is not granted to the helper itself, rely on main app
         // lifecycle commands (RELEASE on XM4 disconnect / XM6 connect) and BT OFF receiver.
-        if (Build.VERSION.SDK_INT < 33 || !hasBtConnect()) return
-        val proxy = leProxy ?: return
+        if (Build.VERSION.SDK_INT < 33 || !hasBtConnect()) return null
+        val proxy = leProxy ?: return null
         val bonded = runCatching { btAdapter?.bondedDevices.orEmpty() }.getOrDefault(emptyList())
         val xm4Connected = bonded.any {
             KeepContract.matchesXm4Bud(it.name, it.address, targetMacs) &&
@@ -403,7 +409,9 @@ class KeepService : Service() {
         val reason = KeepContract.releaseReason(btEnabled, xm4Connected, xm6Connected, elapsed, graceMs)
         if (reason != null) {
             stopAndExit(reason)
+            return null
         }
+        return KeepContract.nextCheckDelayMs(xm4Connected, elapsed, graceMs)
     }
 
     private val exitTask = Runnable { Process.killProcess(Process.myPid()) }

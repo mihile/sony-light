@@ -55,4 +55,11 @@ class Xm4KeepTest {
             )
         }
     }
+
+    @Test fun steadyStateUsesSlowCheckAndDisconnectTracksGraceWindow() {
+        assertEquals(60_000L, KeepContract.nextCheckDelayMs(true, 0L, 15_000L))
+        assertEquals(5_000L, KeepContract.nextCheckDelayMs(false, 0L, 15_000L))
+        assertEquals(2_000L, KeepContract.nextCheckDelayMs(false, 13_000L, 15_000L))
+        assertEquals(500L, KeepContract.nextCheckDelayMs(false, 14_900L, 15_000L))
+    }
 }
