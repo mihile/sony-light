@@ -50,4 +50,11 @@ class Xm4AutoReconnectTest {
         assertFalse(check(xm6Connected = true))
         assertFalse(check(nowMs = 34_999L, lastAttemptMs = 20_000L))
     }
+
+    @Test fun skipsPeerFollowUpWhenPeerAlreadyDroppedOrInitialBudLost() {
+        assertTrue(Xm4AutoReconnect.shouldFollowUpPeer(initialBudStillAlive = true, peerConnected = false, peerWasConnected = false))
+        assertFalse(Xm4AutoReconnect.shouldFollowUpPeer(initialBudStillAlive = true, peerConnected = true, peerWasConnected = true))
+        assertFalse(Xm4AutoReconnect.shouldFollowUpPeer(initialBudStillAlive = true, peerConnected = false, peerWasConnected = true))
+        assertFalse(Xm4AutoReconnect.shouldFollowUpPeer(initialBudStillAlive = false, peerConnected = false, peerWasConnected = false))
+    }
 }

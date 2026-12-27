@@ -121,7 +121,7 @@ fn xm6_le_properties(model: &str, instance: &str) -> bool {
         && instance.to_ascii_uppercase().ends_with("&SPEAKER")
 }
 
-fn default_xm6_le() -> Option<bool> {
+pub(crate) fn default_render() -> Option<(String, String)> {
     let id = unsafe {
         let mm: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -134,6 +134,10 @@ fn default_xm6_le() -> Option<bool> {
         CoTaskMemFree(Some(raw.0.cast()));
         id.ok()?
     };
+    render_properties(&id)
+}
+
+pub(crate) fn render_properties(id: &str) -> Option<(String, String)> {
     let guid = id.rsplit_once('.')?.1;
     let props = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey(format!(
@@ -141,10 +145,15 @@ fn default_xm6_le() -> Option<bool> {
         ))
         .ok()?;
     let prop = |key| props.get_value::<String, _>(key).ok();
-    Some(xm6_le_properties(
-        &prop("{b3f8fa53-0004-438e-9003-51a46e139bfc},6")?,
-        &prop("{b3f8fa53-0004-438e-9003-51a46e139bfc},2")?,
+    Some((
+        prop("{b3f8fa53-0004-438e-9003-51a46e139bfc},6")?,
+        prop("{b3f8fa53-0004-438e-9003-51a46e139bfc},2")?,
     ))
+}
+
+fn default_xm6_le() -> Option<bool> {
+    let (model, instance) = default_render()?;
+    Some(xm6_le_properties(&model, &instance))
 }
 
 pub struct Monitor {

@@ -11,7 +11,7 @@ use sony_ui::{DesktopPrefs, SonyBackend, WindowCommand};
 use crate::prefs;
 
 #[cfg(windows)]
-mod win_bt {
+pub(crate) mod win_bt {
     use super::*;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
@@ -174,6 +174,10 @@ mod win_bt {
     }
 
     pub fn list_ble_devices() -> Vec<BluetoothDeviceEntry> {
+        paired_devices(false)
+    }
+
+    pub(crate) fn paired_devices(known_status_only: bool) -> Vec<BluetoothDeviceEntry> {
         init_com_mta();
         let mut out = Vec::new();
         let Ok(selector) = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true) else {
@@ -200,11 +204,10 @@ mod win_bt {
             let Ok(addr) = ble_dev.BluetoothAddress() else {
                 continue;
             };
-            let connected = ble_dev
-                .ConnectionStatus()
-                .map(|s| s.0 == 1)
-                .unwrap_or(false);
+            let connected = ble_dev.ConnectionStatus().map(|s| s.0 == 1);
             let _ = ble_dev.Close();
+            if known_status_only && connected.is_err() { continue; }
+            let connected = connected.unwrap_or(false);
             let mac = format!(
                 "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
                 (addr >> 40) & 0xFF,
@@ -1114,44 +1117,42 @@ mod win_bt {
             .unwrap_or(false)
     }
 
-    pub fn are_all_buds_connected(lea_buds: &[(String, String)]) -> bool {
-        init_com_mta();
-        if lea_buds.is_empty() {
-            return false;
-        }
-        lea_buds.iter().all(|(_, mac)| {
-            parse_mac_u64(mac)
-                .ok()
-                .and_then(|addr| BluetoothLEDevice::FromBluetoothAddressAsync(addr).ok())
-                .and_then(|op| op.get().ok())
-                .map(|dev| {
-                    let ok =
-                        dev.ConnectionStatus().ok() == Some(BluetoothConnectionStatus::Connected);
-                    let _ = dev.Close();
-                    ok
-                })
-                .unwrap_or(false)
-        })
+    fn bud_connected(mac: &str) -> Option<bool> {
+        let addr = parse_mac_u64(mac).ok()?;
+        let dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr).ok()?.get().ok()?;
+        let status = dev.ConnectionStatus().ok();
+        let _ = dev.Close();
+        status.map(|s| s == BluetoothConnectionStatus::Connected)
     }
 
-    pub fn any_bud_connected(lea_buds: &[(String, String)]) -> bool {
-        init_com_mta();
-        lea_buds.iter().any(|(_, mac)| {
-            parse_mac_u64(mac)
-                .ok()
-                .and_then(|addr| BluetoothLEDevice::FromBluetoothAddressAsync(addr).ok())
-                .and_then(|op| op.get().ok())
-                .map(|dev| {
-                    let ok =
-                        dev.ConnectionStatus().ok() == Some(BluetoothConnectionStatus::Connected);
-                    let _ = dev.Close();
-                    ok
-                })
-                .unwrap_or(false)
-        })
+    pub fn are_all_buds_connected(buds: &[(String, String)]) -> bool {
+        !buds.is_empty() && buds.iter().all(|(_, mac)| bud_connected(mac) == Some(true))
+    }
+
+    pub fn any_bud_connected(buds: &[(String, String)]) -> bool {
+        buds.iter().any(|(_, mac)| bud_connected(mac) == Some(true))
+    }
+
+    pub fn pair_state(buds: &[(String, String)]) -> PairState {
+        let [(_, a), (_, b)] = buds else { return PairState::Unknown };
+        PairState::from_links(bud_connected(a), bud_connected(b))
     }
 
     pub fn disconnect_classic_acl(mac: &str) -> Result<(), String> {
+        let started = Instant::now();
+        let res = disconnect_classic_acl_inner(mac);
+        let status = match &res {
+            Ok(()) => "ok",
+            Err(e) => e.as_str(),
+        };
+        crate::route_log::record(&format!(
+            "classic_acl_disconnect ms={} result={status}",
+            started.elapsed().as_millis()
+        ));
+        res
+    }
+
+    fn disconnect_classic_acl_inner(mac: &str) -> Result<(), String> {
         let addr = parse_mac_u64(mac)?;
         unsafe {
             let params = BLUETOOTH_FIND_RADIO_PARAMS {
@@ -1546,7 +1547,11 @@ mod win_bt {
     }
 
     pub fn restore_le_audio_buds(lea_buds: &[(String, String)]) -> bool {
-        let mut pending: Vec<String> = lea_buds.iter().map(|(_, mac)| mac.clone()).collect();
+        let mut pending: Vec<String> = lea_buds.iter()
+            .filter(|(_, mac)| bud_connected(mac) != Some(true))
+            .map(|(_, mac)| mac.clone()).collect();
+        if pending.is_empty() { return !lea_buds.is_empty(); }
+        crate::route_log::record(&format!("restore links begin missing={}", pending.len()));
         for attempt in 0..2 {
             if pending.is_empty() {
                 break;
@@ -1594,6 +1599,7 @@ mod win_bt {
             }
         }
         thread::sleep(Duration::from_millis(250));
+        crate::route_log::record(&format!("restore links end missing={}", pending.len()));
         pending.is_empty()
     }
 
@@ -2336,26 +2342,67 @@ fn wait_cancelable(cmd_rx: &Receiver<WorkerCmd>, dur: Duration) -> bool {
     true
 }
 
-/// Cleanly hand off WF-1000XM4 from Windows LE Audio to Classic A2DP before opening RFCOMM.
-/// Opening Classic RFCOMM directly while LE Audio is still active causes XM4 2.3.1 to drop both
-/// links simultaneously and announce "Bluetooth pairing".
 #[cfg(windows)]
-fn switch_xm4_to_classic_transport(cmd_rx: &Receiver<WorkerCmd>) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PairState { Unknown, Down, Partial, Both }
+
+#[cfg(windows)]
+impl PairState {
+    fn from_links(a: Option<bool>, b: Option<bool>) -> Self {
+        match (a, b) {
+            (Some(false), Some(false)) => Self::Down,
+            (Some(true), Some(true)) => Self::Both,
+            (Some(true), _) | (_, Some(true)) => Self::Partial,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn disconnect_before_classic(self, endpoint: bool) -> bool {
+        match self {
+            Self::Down => false,
+            Self::Unknown => endpoint,
+            Self::Partial | Self::Both => true,
+        }
+    }
+
+    fn try_le_first(self, endpoint: bool, classic: bool) -> bool {
+        // Explicit LC3 request with evidence of an existing LE session.
+        // Don't open Classic MDR over a live LE link just to repair its peer.
+        !classic && match self {
+            Self::Both | Self::Partial => true,
+            Self::Down => endpoint,
+            Self::Unknown => false,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn switch_xm4_to_classic_transport(cmd_rx: &Receiver<WorkerCmd>) -> Result<bool, String> {
     let buds = win_bt::xm4_le_buds();
-    let le_active =
-        win_bt::any_bud_connected(&buds) || crate::win_audio::has_le_audio_endpoint("WF-1000XM4");
-    if le_active {
+    let links = win_bt::pair_state(&buds);
+    let endpoint = crate::win_audio::has_le_audio_endpoint("WF-1000XM4");
+    crate::route_log::record(&format!("classic prepare pair={links:?} le_endpoint={endpoint}"));
+    // An orphan endpoint can cause a 20+ second driver timeout. Conversely, an
+    // actual LE link must drain before paging Classic even if MMDevice vanished.
+    if links.disconnect_before_classic(endpoint) || (links == PairState::Unknown && win_bt::any_bud_connected(&buds)) {
         let res = crate::win_audio::ks_bt_audio_control("WF-1000XM4", true, false);
         log::info!("XM4 Classic switch: KS disconnect LE Audio -> {res:?}");
+        let mut drained = false;
         for _ in 0..16 {
             if !wait_cancelable(cmd_rx, Duration::from_millis(150)) {
-                return false;
+                return Ok(false);
             }
-            if !crate::win_audio::has_le_audio_endpoint("WF-1000XM4")
-                && !win_bt::any_bud_connected(&buds)
-            {
+            let state = win_bt::pair_state(&buds);
+            if state == PairState::Down || (buds.len() != 2
+                && !crate::win_audio::has_le_audio_endpoint("WF-1000XM4")
+                && !win_bt::any_bud_connected(&buds)) {
+                drained = true;
                 break;
             }
+        }
+        if !drained {
+            crate::route_log::record("classic stopped: LE links did not drain");
+            return Err("Windows에서 XM4 LE 연결 해제를 확인하지 못해 일반 연결을 중단했습니다.".into());
         }
     }
     if !crate::win_audio::has_classic_audio_endpoint("WF-1000XM4") {
@@ -2363,7 +2410,7 @@ fn switch_xm4_to_classic_transport(cmd_rx: &Receiver<WorkerCmd>) -> bool {
         log::info!("XM4 Classic switch: KS reconnect Classic -> {res:?}");
         for _ in 0..24 {
             if !wait_cancelable(cmd_rx, Duration::from_millis(200)) {
-                return false;
+                return Ok(false);
             }
             if crate::win_audio::has_classic_audio_endpoint("WF-1000XM4") {
                 log::info!("XM4 Classic switch: Classic endpoint active");
@@ -2371,7 +2418,9 @@ fn switch_xm4_to_classic_transport(cmd_rx: &Receiver<WorkerCmd>) -> bool {
             }
         }
     }
-    true
+    crate::win_audio::disable_bt_headset_endpoints();
+    crate::win_audio::preserve_non_bt_comm_capture();
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -2721,7 +2770,8 @@ fn run_le_audio_bridge_session(
         target.lea_buds.len()
     );
 
-    if !target.classic_already_connected && !crate::win_audio::has_le_audio_endpoint(&device_name) {
+    if !win_bt::any_bud_connected(&target.lea_buds)
+        || !crate::win_audio::has_le_audio_endpoint(&device_name) {
         evt_tx.disconnect(Some("LE 오디오 출력 장치를 확인하지 못했습니다.".into()));
         return;
     }
@@ -2748,7 +2798,7 @@ fn run_le_audio_bridge_session(
             if !sess.state.model_name.is_empty() {
                 display_name = sess.state.model_name.clone();
             }
-            let _ = crate::win_audio::restore_le_audio_default_endpoint(&display_name);
+            // Attaching MDR control must not move audio from another output.
             sync_live_state_view(&sess.state, &display_name, &mut state);
             live_conn = Some((sock, sess));
         }
@@ -2772,6 +2822,7 @@ fn run_le_audio_bridge_session(
 
     let mut hotkeys = crate::hotkeys::TrayKeys::default();
     let mut pending_batch: Vec<DeviceAction> = Vec::new();
+    let mut deferred = std::collections::VecDeque::new();
     let mut run_burst_now = false;
     let mut last_liveness = Instant::now();
     let mut missed_liveness: u8 = 0;
@@ -2779,20 +2830,24 @@ fn run_le_audio_bridge_session(
     loop {
         if last_liveness.elapsed() >= Duration::from_secs(2) {
             last_liveness = Instant::now();
-            let connected = live_conn.is_some() || monitor.as_ref().is_some_and(|m| m.any_connected());
+            // A live RFCOMM control socket says nothing about LE playback.
+            let connected = match &monitor {
+                Some(mon) => mon.any_connected(),
+                None => win_bt::any_bud_connected(&target.lea_buds),
+            };
             if connected && crate::win_audio::has_le_audio_endpoint(&device_name) {
                 missed_liveness = 0;
             } else {
                 missed_liveness += 1;
                 if missed_liveness >= 2 {
-                    log::info!("LE Audio Bridge: audio endpoint disconnected");
+                    crate::route_log::record(&format!("bridge lost le_link={connected} mdr={}", live_conn.is_some()));
                     evt_tx.disconnect(None);
                     return;
                 }
             }
         }
         if let Some((sock, session)) = live_conn.as_mut() {
-            let mut drop_live_to_passive = false;
+            let mut lost_control = false;
             let mut exit_after_send = false;
             while let Some(cmd) = cmd_rx
                 .try_recv()
@@ -2826,7 +2881,7 @@ fn run_le_audio_bridge_session(
                         evt_tx.publish(&state);
                         for pkt in pkts {
                             if sock.send_all(&pkt).is_err() {
-                                drop_live_to_passive = true;
+                                lost_control = true;
                                 break;
                             }
                         }
@@ -2842,7 +2897,7 @@ fn run_le_audio_bridge_session(
                                     exit_after_send = true;
                                 } else {
                                     log::warn!("LE Audio live send error: {e}");
-                                    drop_live_to_passive = true;
+                                    lost_control = true;
                                 }
                                 break;
                             }
@@ -2879,13 +2934,13 @@ fn run_le_audio_bridge_session(
                 return;
             }
 
-            if !drop_live_to_passive {
+            if !lost_control {
                 match sock.recv_bytes(25) {
                     Ok(Some(bytes)) => {
                         let replies = session.on_bytes_received(&bytes);
                         for pkt in replies {
                             if sock.send_all(&pkt).is_err() {
-                                drop_live_to_passive = true;
+                                lost_control = true;
                                 break;
                             }
                         }
@@ -2901,19 +2956,19 @@ fn run_le_audio_bridge_session(
                     Ok(None) => {
                         for pkt in session.poll_timeout() {
                             if sock.send_all(&pkt).is_err() {
-                                drop_live_to_passive = true;
+                                lost_control = true;
                                 break;
                             }
                         }
                     }
                     Err(e) => {
                         log::info!("LE Audio live RFCOMM dropped: {e}");
-                        drop_live_to_passive = true;
+                        lost_control = true;
                     }
                 }
             }
 
-            if drop_live_to_passive {
+            if lost_control {
                 let cached_snapshot = live_conn
                     .take()
                     .map(|(_, s)| s.state)
@@ -2923,46 +2978,19 @@ fn run_le_audio_bridge_session(
                         &target.classic_mac,
                         &le_bridge::encode_cached_state(&snap),
                     );
-                    state = snap;
                 }
-                if win_bt::is_classic_connected(&target.classic_mac) {
-                    let _ = win_bt::disconnect_classic_acl(&target.classic_mac);
-                    thread::sleep(Duration::from_millis(450));
-                }
-                if !win_bt::are_all_buds_connected(&target.lea_buds) {
-                    let _ = win_bt::restore_le_audio_buds(&target.lea_buds);
-                }
-                let mon = win_bt::BleLeAudioMonitor::open(&target.lea_buds);
-                let any = mon.any_connected();
-                let fresh_bat = mon.poll_battery_events();
-                monitor = Some(mon);
-                if !any {
-                    evt_tx.disconnect(None);
-                    return;
-                }
-                state.connected = true;
-                state.le_audio_bridge = true;
-                state.le_audio_live = false;
-                state.le_audio_syncing = false;
-                state.audio_codec = "LC3 (LE Audio)".to_string();
-                state.le_audio = Some(true);
-                state.le_audio_supported = true;
-                state.le_audio_changeable = true;
-                state.le_audio_pending = None;
-                state.le_audio_failed = false;
-                state.status_message = "LE 오디오 제어 모드".to_string();
-                apply_ble_battery(&mut state, &fresh_bat);
-                evt_tx.publish(&state);
-                last_liveness = Instant::now();
-                missed_liveness = 0;
+                // Another host may have taken control. Leave both transports and
+                // the default output alone, just as the regular MDR worker does.
+                crate::route_log::record("bridge control lost: yield without reconnect");
+                evt_tx.disconnect(None);
+                return;
             }
             continue;
         }
 
         // Passive LE Audio Bridge mode (`live_conn` is `None`).
-        while let Some(cmd) = cmd_rx
-            .try_recv()
-            .ok()
+        while let Some(cmd) = deferred.pop_front()
+            .or_else(|| cmd_rx.try_recv().ok())
             .or_else(|| hotkeys.next(&state))
         {
             match cmd {
@@ -3040,9 +3068,34 @@ fn run_le_audio_bridge_session(
                 return;
             }
 
-            // Automatically restore both LE Audio buds (`_L` and `_R`) in parallel.
-            let restored = win_bt::restore_le_audio_buds(&target.lea_buds);
+            // Restore only after completing our own settings transaction.
+            // A failed burst may be a handoff; it is not authority to page the buds.
+            if let Err(error) = burst_res {
+                crate::route_log::record("bridge transaction failed: yield without reconnect");
+                evt_tx.disconnect(Some(format!("LE 오디오 설정 적용 실패: {error}")));
+                return;
+            }
+            // A disconnect may have arrived while RFCOMM was blocking. Keep
+            // intervening settings commands in order rather than consuming them.
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(WorkerCmd::Disconnect) | Err(mpsc::TryRecvError::Disconnected) => {
+                        evt_tx.disconnect(None);
+                        return;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Ok(cmd) => deferred.push_back(cmd),
+                }
+            }
+            if !win_bt::are_all_buds_connected(&target.lea_buds) {
+                crate::route_log::record("bridge restore after settings");
+                win_bt::restore_le_audio_buds(&target.lea_buds);
+            }
             let new_mon = win_bt::BleLeAudioMonitor::open(&target.lea_buds);
+            if !new_mon.any_connected() || !crate::win_audio::has_le_audio_endpoint(&device_name) {
+                evt_tx.disconnect(Some("설정을 적용했지만 Windows LE 오디오 출력을 확인하지 못했습니다.".into()));
+                return;
+            }
             let fresh_bat = new_mon.poll_battery_events();
             monitor = Some(new_mon);
 
@@ -3060,13 +3113,6 @@ fn run_le_audio_bridge_session(
             apply_ble_battery(&mut state, &fresh_bat);
             evt_tx.publish(&state);
 
-            if let Err(e) = burst_res {
-                log::warn!("LE Audio Bridge burst failed (restored={restored}): {e}");
-                if !restored && !monitor.as_ref().is_some_and(|m| m.any_connected()) {
-                    evt_tx.disconnect(Some(format!("LE 오디오 설정 적용 실패: {e}")));
-                    return;
-                }
-            }
             last_liveness = Instant::now();
             missed_liveness = 0;
             continue;
@@ -3123,7 +3169,7 @@ impl WindowsBackend {
         if self.evt_rx.is_some() || self.connecting || self.state.connected {
             return;
         }
-        let candidates: Vec<_> = self.devices.iter().filter(|d| d.connected).cloned().collect();
+        let mut candidates: Vec<_> = self.devices.iter().filter(|d| d.connected).cloned().collect();
         if candidates.is_empty() {return;}
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (events, receiver) = sony_ui::DeviceSender::channel(self.ui_context());
@@ -3131,6 +3177,11 @@ impl WindowsBackend {
         self.evt_rx = Some(receiver);
         thread::spawn(move || {
             win_bt::init_com_mta();
+            // An active render endpoint need not be the user's chosen output.
+            if let Some((model, _)) = crate::win_codec::default_render() {
+                let default = win_bt::normalize_sony_name(&model);
+                candidates.sort_by_key(|d| !win_bt::normalize_sony_name(&d.name).eq_ignore_ascii_case(&default));
+            }
             for dev in candidates {
                 if let Some(monitor) = crate::win_codec::Monitor::new(&dev.mac, &dev.name) {
                     if monitor.available() {
@@ -3172,12 +3223,14 @@ impl WindowsBackend {
                 let mac = device.mac;
                 let name = device.name;
                 let prefer_ble = device.is_ble && route == sony_ui::AudioRoute::Auto;
+                crate::route_log::record(&format!("requested route={route:?} xm4={}",
+                    win_bt::normalize_sony_name(&name).eq_ignore_ascii_case("WF-1000XM4")));
                 let mut route = route;
                 if route == sony_ui::AudioRoute::DisableLe
                     && win_bt::normalize_sony_name(&name).eq_ignore_ascii_case("WF-1000XM4")
                 {
-                    if !switch_xm4_to_classic_transport(&cmd_rx) {
-                        evt_tx.disconnect(None);
+                    if let outcome @ (Ok(false) | Err(_)) = switch_xm4_to_classic_transport(&cmd_rx) {
+                        evt_tx.disconnect(outcome.err());
                         return;
                     }
                     let needs_wait = match set_xm4_mode_win(&mac, &name, false, &cmd_rx) {
@@ -3223,8 +3276,8 @@ impl WindowsBackend {
                 if route == sony_ui::AudioRoute::LePairing
                     && win_bt::normalize_sony_name(&name).eq_ignore_ascii_case("WF-1000XM4")
                 {
-                    if !switch_xm4_to_classic_transport(&cmd_rx) {
-                        evt_tx.disconnect(None);
+                    if let outcome @ (Ok(false) | Err(_)) = switch_xm4_to_classic_transport(&cmd_rx) {
+                        evt_tx.disconnect(outcome.err());
                         return;
                     }
                     let (sock, session) =
@@ -3261,24 +3314,34 @@ impl WindowsBackend {
                 }
                 if route == sony_ui::AudioRoute::Lc3 {
                     let mut buds = win_bt::xm4_le_buds();
-                    let all_up = win_bt::are_all_buds_connected(&buds);
+                    let links = win_bt::pair_state(&buds);
                     let has_ep = crate::win_audio::has_le_audio_endpoint("WF-1000XM4");
-                    let already_le = buds.len() == 2 && all_up && has_ep;
-                    log::info!(
-                        "XM4 Lc3 route: buds={:?} all_up={all_up} has_ep={has_ep} already_le={already_le}",
-                        buds
-                    );
-                    if !already_le {
+                    let classic_audio = crate::win_audio::has_classic_audio_endpoint("WF-1000XM4");
+                    let le_first = links.try_le_first(has_ep, classic_audio);
+                    crate::route_log::record(&format!(
+                        "lc3 pair={links:?} endpoint={has_ep} classic_audio={classic_audio} direct={le_first}"
+                    ));
+                    if !(links == PairState::Both && has_ep) && !le_first {
                         // Open Classic MDR to verify live R/L LE MACs, disable DSEE/Multipoint,
                         // and either enable LE Audio or enter LE Audio pairing + auto-pair.
+                        let mdr_started = Instant::now();
+                        crate::route_log::record("lc3 classic_mdr begin");
                         let (sock, session) =
                             match open_xm4_classic_session_win(&mac, &name, &cmd_rx) {
                                 Ok(Some(v)) => v,
                                 Ok(None) => {
+                                    crate::route_log::record(&format!(
+                                        "lc3 classic_mdr canceled ms={}",
+                                        mdr_started.elapsed().as_millis()
+                                    ));
                                     evt_tx.disconnect(None);
                                     return;
                                 }
                                 Err(e) => {
+                                    crate::route_log::record(&format!(
+                                        "lc3 classic_mdr failed ms={} err={e}",
+                                        mdr_started.elapsed().as_millis()
+                                    ));
                                     evt_tx.disconnect(Some(e));
                                     return;
                                 }
@@ -3288,6 +3351,11 @@ impl WindowsBackend {
                             Some((r_mac, l_mac)) => !win_bt::xm4_buds_match_macs(&buds, r_mac, l_mac),
                             None => buds.len() != 2,
                         };
+                        crate::route_log::record(&format!(
+                            "lc3 classic_mdr end ms={} le_audio={:?} needs_pair={needs_pair}",
+                            mdr_started.elapsed().as_millis(),
+                            session.state.le_audio
+                        ));
                         log::info!(
                             "XM4 Lc3 handshake: le_audio={:?} live_macs={:?} needs_pair={needs_pair}",
                             session.state.le_audio,
@@ -3368,7 +3436,9 @@ impl WindowsBackend {
                         let ks_res =
                             crate::win_audio::ks_bt_audio_control("WF-1000XM4", false, false);
                         log::info!("XM4 Lc3 KS disconnect Classic -> {ks_res:?}");
-                        for _ in 0..4 {
+                        // Classic A2DP can flip active right after KS returns ok while paging settles;
+                        // wait briefly (300ms) then force ACL disconnect if the link is still up.
+                        for _ in 0..2 {
                             if !wait_cancelable(&cmd_rx, Duration::from_millis(150)) {
                                 evt_tx.disconnect(None);
                                 return;
@@ -3388,13 +3458,23 @@ impl WindowsBackend {
                             }
                         }
                     }
-                    if !win_bt::are_all_buds_connected(&buds)
-                        || !crate::win_audio::has_le_audio_endpoint("WF-1000XM4")
-                    {
+                    // KS controls the render endpoint. If it already appears
+                    // active, repair missing radios directly, never page it again.
+                    let mut retry_ks = false;
+                    if crate::win_audio::has_le_audio_endpoint("WF-1000XM4") {
+                        if !win_bt::are_all_buds_connected(&buds) {
+                            win_bt::restore_le_audio_buds(&buds);
+                        }
+                    } else {
                         let ks_le =
                             crate::win_audio::ks_bt_audio_control("WF-1000XM4", true, true);
                         log::info!("XM4 Lc3 KS reconnect LE Audio -> {ks_le:?}");
+                        retry_ks = ks_le.is_ok();
                         if ks_le.is_err() {
+                            if !wait_cancelable(&cmd_rx, Duration::from_millis(25)) {
+                                evt_tx.disconnect(None);
+                                return;
+                            }
                             let restored = win_bt::restore_le_audio_buds(&buds);
                             log::info!("XM4 Lc3 restore_le_audio_buds fallback -> {restored}");
                         }
@@ -3410,18 +3490,22 @@ impl WindowsBackend {
                                 thread::sleep(Duration::from_millis(250));
                             }
                             if !win_bt::are_all_buds_connected(&buds) {
-                                let _ = crate::win_audio::ks_bt_audio_control("WF-1000XM4", true, true);
+                                if retry_ks && !crate::win_audio::has_le_audio_endpoint("WF-1000XM4") {
+                                    let _ = crate::win_audio::ks_bt_audio_control("WF-1000XM4", true, true);
+                                }
                                 let restored = win_bt::restore_le_audio_buds(&buds);
                                 log::info!("XM4 Lc3 tick 12 restore_le_audio_buds -> {restored}");
                             }
                         }
-                        if win_bt::are_all_buds_connected(&buds)
+                        if buds.len() == 2 && win_bt::are_all_buds_connected(&buds)
                             && crate::win_audio::has_le_audio_endpoint("WF-1000XM4")
                         {
                             if let Err(e) = crate::win_audio::restore_le_audio_default_endpoint("WF-1000XM4") {
+                                crate::route_log::record("lc3 select default failed");
                                 evt_tx.disconnect(Some(e));
                                 return;
                             }
+                            crate::route_log::record("lc3 selected both links and active endpoint");
                             let target = win_bt::LeBridgeTarget {
                                 classic_mac: mac, classic_already_connected: false, lea_buds: buds,
                             };
@@ -3429,14 +3513,23 @@ impl WindowsBackend {
                             return;
                         }
                     }
-                    evt_tx.disconnect(Some("양쪽 LE 오디오 연결을 확인하지 못했습니다. 블루투스 설정에서 연결해 주세요.".into()));
+                    let links = win_bt::pair_state(&buds);
+                    let endpoint = crate::win_audio::has_le_audio_endpoint("WF-1000XM4");
+                    crate::route_log::record(&format!("lc3 failed pair={links:?} endpoint={endpoint}"));
+                    let message = match (links, endpoint) {
+                        (PairState::Both, false) => "양쪽 이어버드는 연결됐지만 Windows가 LE 오디오 출력을 만들지 못했습니다.",
+                        (PairState::Down, true) => "Windows에 XM4 출력만 남아 있고 양쪽 이어버드가 연결되지 않았습니다.",
+                        (PairState::Partial, _) => "한쪽 이어버드만 연결됐습니다. 양쪽 착용 상태를 확인해 주세요.",
+                        _ => "양쪽 LE 오디오 연결을 확인하지 못했습니다. 블루투스 설정에서 연결해 주세요.",
+                    };
+                    evt_tx.disconnect(Some(message.into()));
                     return;
                 }
                 if route == sony_ui::AudioRoute::Classic
                     && win_bt::normalize_sony_name(&name).eq_ignore_ascii_case("WF-1000XM4")
                 {
-                    if !switch_xm4_to_classic_transport(&cmd_rx) {
-                        evt_tx.disconnect(None);
+                    if let outcome @ (Ok(false) | Err(_)) = switch_xm4_to_classic_transport(&cmd_rx) {
+                        evt_tx.disconnect(outcome.err());
                         return;
                     }
                 }
@@ -4058,6 +4151,11 @@ impl SonyBackend for WindowsBackend {
         !self.xm4_pair_ready
     }
 
+    #[cfg(windows)]
+    fn xm4_route_issue(&self) -> Option<&'static str> {
+        crate::route_log::xm4_issue()
+    }
+
     fn take_xm4_pairing_notice(&mut self) -> bool {
         std::mem::take(&mut self.show_pairing)
     }
@@ -4135,5 +4233,37 @@ mod tests {
         assert_eq!(list[0].mac, "02:00:00:00:02:00");
         assert!(list[0].connected);
         assert!(list[0].is_ble);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod route_tests {
+    use super::PairState::*;
+
+    #[test]
+    fn stale_endpoint_does_not_request_another_disconnect() {
+        assert!(!Down.disconnect_before_classic(true));
+        assert!(Both.disconnect_before_classic(false));
+        assert!(Partial.disconnect_before_classic(true));
+        assert!(Unknown.disconnect_before_classic(true));
+    }
+
+    #[test]
+    fn known_pair_prefers_direct_le_repair_when_classic_is_idle() {
+        assert!(Down.try_le_first(true,false));
+        assert!(Partial.try_le_first(false,false));
+        assert!(Both.try_le_first(false,false));
+        assert!(!Down.try_le_first(false,false));
+        assert!(!Unknown.try_le_first(true,false));
+        assert!(!Down.try_le_first(true,true));
+    }
+
+    #[test]
+    fn unknown_link_is_not_a_confirmed_disconnect() {
+        use super::PairState;
+        assert_eq!(PairState::from_links(None, Some(false)), Unknown);
+        assert_eq!(PairState::from_links(Some(false), Some(false)), Down);
+        assert_eq!(PairState::from_links(Some(true), Some(false)), Partial);
+        assert_eq!(PairState::from_links(Some(true), Some(true)), Both);
     }
 }

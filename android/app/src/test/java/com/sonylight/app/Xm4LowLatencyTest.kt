@@ -24,8 +24,7 @@ class Xm4LowLatencyTest {
                 helperInstalled = false,
                 keeperRunning = false,
                 uidImportance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND,
-                canDrawOverlays = true,
-                shizukuReady = true
+                canDrawOverlays = true
             )
         )
         assertEquals(
@@ -34,8 +33,7 @@ class Xm4LowLatencyTest {
                 helperInstalled = true,
                 keeperRunning = true,
                 uidImportance = RunningAppProcessInfo.IMPORTANCE_CACHED,
-                canDrawOverlays = false,
-                shizukuReady = false
+                canDrawOverlays = false
             )
         )
         assertEquals(
@@ -44,8 +42,7 @@ class Xm4LowLatencyTest {
                 helperInstalled = true,
                 keeperRunning = false,
                 uidImportance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND,
-                canDrawOverlays = false,
-                shizukuReady = false
+                canDrawOverlays = false
             )
         )
         assertEquals(
@@ -54,18 +51,16 @@ class Xm4LowLatencyTest {
                 helperInstalled = true,
                 keeperRunning = false,
                 uidImportance = RunningAppProcessInfo.IMPORTANCE_CACHED,
-                canDrawOverlays = true,
-                shizukuReady = false
+                canDrawOverlays = true
             )
         )
         assertEquals(
-            Xm4LowLatency.ColdAction.START_VIA_SHIZUKU,
+            Xm4LowLatency.ColdAction.POST_NOTIFICATION,
             Xm4LowLatency.decideArmAction(
                 helperInstalled = true,
                 keeperRunning = false,
                 uidImportance = RunningAppProcessInfo.IMPORTANCE_CACHED,
-                canDrawOverlays = false,
-                shizukuReady = true
+                canDrawOverlays = false
             )
         )
         assertEquals(
@@ -74,9 +69,16 @@ class Xm4LowLatencyTest {
                 helperInstalled = true,
                 keeperRunning = false,
                 uidImportance = RunningAppProcessInfo.IMPORTANCE_GONE,
-                canDrawOverlays = false,
-                shizukuReady = false
+                canDrawOverlays = false
             )
         )
+    }
+
+    @Test fun debouncesDualBudAclConnectBursts() {
+        assertTrue(Xm4LowLatency.shouldHandleAclBurst(nowMs = 10_000L, lastHandledMs = 0L))
+        assertFalse(Xm4LowLatency.shouldHandleAclBurst(nowMs = 10_048L, lastHandledMs = 10_000L))
+        assertFalse(Xm4LowLatency.shouldHandleAclBurst(nowMs = 12_999L, lastHandledMs = 10_000L))
+        assertTrue(Xm4LowLatency.shouldHandleAclBurst(nowMs = 13_000L, lastHandledMs = 10_000L))
+        assertTrue(Xm4LowLatency.shouldHandleAclBurst(nowMs = 500L, lastHandledMs = 10_000L))
     }
 }

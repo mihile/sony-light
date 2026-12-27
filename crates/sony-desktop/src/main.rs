@@ -10,6 +10,8 @@ mod prefs;
 mod win_audio;
 #[cfg(windows)]
 mod win_codec;
+#[cfg(windows)]
+mod route_log;
 
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -172,10 +174,20 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     let start_in_tray = args.iter().any(|a| a == "--tray");
+    #[cfg(windows)]
+    let single_instance = match single_instance::acquire(start_in_tray) {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+    #[cfg(windows)]
+    route_log::start();
 
     let shared_tx: TrayActionSender = Arc::new(Mutex::new(None));
     let shared_ctx: SharedEguiCtx = Arc::new(Mutex::new(None));
     let (win_cmd_tx, win_cmd_rx) = mpsc::channel::<WindowCommand>();
+
+    #[cfg(windows)]
+    single_instance.listen_for_show(win_cmd_tx.clone(), shared_ctx.clone());
 
     #[cfg(windows)]
     let tray_icon = setup_tray(shared_tx.clone(), win_cmd_tx, shared_ctx.clone());
@@ -218,4 +230,114 @@ fn main() -> eframe::Result<()> {
             )))
         }),
     )
+}
+
+#[cfg(windows)]
+mod single_instance {
+    use super::*;
+    use windows::core::PCWSTR;
+    use windows::Win32::{
+        Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0},
+        System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject, INFINITE},
+        UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY},
+    };
+
+    const MUTEX_NAME: &str = "Local\\SonyLightDesktopInstance";
+    const EVENT_NAME: &str = "Local\\SonyLightDesktopShowEvent";
+
+    pub(super) struct Guard {
+        mutex: HANDLE,
+        event: HANDLE,
+    }
+
+    // Kernel handles may be waited on from a dedicated listener thread.
+    unsafe impl Send for Guard {}
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.event);
+                let _ = CloseHandle(self.mutex);
+            }
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn acquire_named(mutex_name: &str, event_name: &str, signal_if_exists: bool) -> Option<Guard> {
+        unsafe {
+            let m = wide(mutex_name);
+            let e = wide(event_name);
+            let Ok(mutex) = CreateMutexW(None, false, PCWSTR(m.as_ptr())) else {
+                return None;
+            };
+            let already = GetLastError() == ERROR_ALREADY_EXISTS;
+            let Ok(event) = CreateEventW(None, false, false, PCWSTR(e.as_ptr())) else {
+                let _ = CloseHandle(mutex);
+                return None;
+            };
+            if already {
+                if signal_if_exists {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = SetEvent(event);
+                }
+                let _ = CloseHandle(event);
+                let _ = CloseHandle(mutex);
+                return None;
+            }
+            Some(Guard { mutex, event })
+        }
+    }
+
+    pub(super) fn acquire(start_in_tray: bool) -> Option<Guard> {
+        acquire_named(MUTEX_NAME, EVENT_NAME, !start_in_tray)
+    }
+
+    impl Guard {
+        pub(super) fn listen_for_show(
+            &self,
+            win_tx: Sender<WindowCommand>,
+            shared_ctx: SharedEguiCtx,
+        ) {
+            let raw_event = self.event.0 as usize;
+            std::thread::spawn(move || {
+                let event = HANDLE(raw_event as *mut core::ffi::c_void);
+                loop {
+                    let wait = unsafe { WaitForSingleObject(event, INFINITE) };
+                    if wait != WAIT_OBJECT_0 {
+                        break;
+                    }
+                    show_main_window_win32(&win_tx, &shared_ctx);
+                }
+            });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn second_instance_signals_existing_event_instead_of_acquiring() {
+            let pid = std::process::id();
+            let mutex_name = format!("Local\\SonyLightTestMutex-{pid}");
+            let event_name = format!("Local\\SonyLightTestEvent-{pid}");
+            let first = acquire_named(&mutex_name, &event_name, true)
+                .expect("first instance should acquire");
+            // Duplicate --tray launch must exit without signaling.
+            assert!(acquire_named(&mutex_name, &event_name, false).is_none());
+            assert_ne!(
+                unsafe { WaitForSingleObject(first.event, 0) },
+                WAIT_OBJECT_0
+            );
+            // Normal duplicate launch must exit and signal the first instance.
+            assert!(acquire_named(&mutex_name, &event_name, true).is_none());
+            assert_eq!(
+                unsafe { WaitForSingleObject(first.event, 0) },
+                WAIT_OBJECT_0
+            );
+        }
+    }
 }

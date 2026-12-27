@@ -54,6 +54,9 @@ class Xm4KeepTest {
                 KeepContract.nextReleaseStep(KeepContract.ACTION_RELEASE, codec75ms)
             )
         }
+        assertEquals("xm4_disconnected", KeepContract.resolveReleaseReason(KeepContract.ACTION_RELEASE, "xm4_disconnected"))
+        assertEquals("auto_release", KeepContract.resolveReleaseReason(KeepContract.ACTION_RELEASE, ""))
+        assertEquals("manual_release", KeepContract.resolveReleaseReason(KeepContract.ACTION_CONFIRM_RELEASE, "xm4_disconnected"))
     }
 
     @Test fun steadyStateUsesSlowCheckAndDisconnectTracksGraceWindow() {

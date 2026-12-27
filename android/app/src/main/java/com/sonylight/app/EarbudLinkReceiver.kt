@@ -39,6 +39,10 @@ class EarbudLinkReceiver : BroadcastReceiver() {
             monitor?.profile?.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED
 
         @RequiresApi(33)
+        internal fun leConnecting(device: BluetoothDevice) =
+            monitor?.profile?.getConnectionState(device) == BluetoothProfile.STATE_CONNECTING
+
+        @RequiresApi(33)
         internal fun leDisconnected(device: BluetoothDevice) =
             monitor?.profile?.getConnectionState(device) == BluetoothProfile.STATE_DISCONNECTED
 
@@ -92,7 +96,7 @@ class EarbudLinkReceiver : BroadcastReceiver() {
         }
         if (!runCatching { bud.isXm6() }.getOrDefault(false)) return
         if (intent.action == BluetoothDevice.ACTION_ACL_CONNECTED) {
-            Xm4LowLatency.release(context)
+            Xm4LowLatency.release(context, "xm6_connected")
         }
         val cold = monitor == null
         val watcher = start(context)

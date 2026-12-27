@@ -666,6 +666,16 @@ object BluetoothBridge {
         resolvedXm4LeBuds(bt).size == 2
     }.getOrDefault(false)
 
+    @JvmStatic
+    @SuppressLint("MissingPermission")
+    fun canRediscoverXm4(right: String, left: String): Boolean = runCatching {
+        val ctx = appContext ?: return false
+        val pair = resolvedXm4LeBuds(adapter() ?: return false, ctx).toMap()
+        pair["R"]?.address.equals(right, true) && pair["L"]?.address.equals(left, true) &&
+            pair.values.all { EarbudLinkReceiver.leDisconnected(it) } &&
+            !Xm4Live.routed(ctx, pair.values.toList())
+    }.getOrDefault(false)
+
     // Verified on Galaxy S25 Edge + WF-1000XM4 2.3.1: chaining _L.createBond(TRANSPORT_LE)
     // immediately on _R's BOND_BONDED starts _L bonding before CsisActiveObserverSet triggers
     // SMP_SIRK_DEVICE_INVALID, placing both buds in the same CSIP stereo group cleanly.
@@ -829,9 +839,26 @@ object BluetoothBridge {
         else -> Xm4Join.CONNECT_CLASSIC
     }
 
+    internal fun retryXm4Discovery(allowed: Boolean, elapsedMs: Long, sawLiveBud: Boolean, bothDown: Boolean) =
+        allowed && elapsedMs >= 10_000L && !sawLiveBud && bothDown
+
+    internal fun shouldIssueXm4Request(
+        next: Xm4Join,
+        lastRequest: Xm4Join?,
+        elapsedMs: Long,
+        targetConnecting: Boolean
+    ): Boolean {
+        if (next == Xm4Join.WAIT_FOR_ROUTE) return false
+        if (next != lastRequest) return true
+        val minIntervalMs = if (targetConnecting &&
+            (next == Xm4Join.CONNECT_LEFT || next == Xm4Join.CONNECT_RIGHT)
+        ) 12_000L else 4_000L
+        return elapsedMs >= minIntervalMs
+    }
+
     @JvmStatic
     @SuppressLint("MissingPermission")
-    fun selectXm4Route(mac: String, le: Boolean, prepare: Boolean): String {
+    fun selectXm4Route(mac: String, le: Boolean, prepare: Boolean, allowRetry: Boolean): String {
         val ctx = appContext ?: return "앱을 다시 열어 주세요."
         val bt = adapter() ?: return "블루투스를 켜 주세요."
         if (Build.VERSION.SDK_INT < 37) return "블루투스 설정에서 연결할 기기를 선택하세요."
@@ -858,7 +885,8 @@ object BluetoothBridge {
             fun linked() = manager.myAssociations.mapNotNull { it.deviceMacAddress?.toString()?.uppercase() }
             fun request(dev: BluetoothDevice, command: String) {
                 val result = BluetoothDevice::class.java.getMethod(command).invoke(dev)
-                Log.i(TAG, "XM4 route le=$le $command result=$result")
+                val side = resolvedBuds.firstOrNull { it.second == dev }?.first ?: "Classic"
+                Log.i(TAG, "XM4 route le=$le $side $command result=$result")
             }
             if (prepare) {
                 Xm4AutoReconnect.setClassicPreferred(ctx, !le)
@@ -869,8 +897,15 @@ object BluetoothBridge {
                 }.map { resolvedDeviceName(it, ctx).ifEmpty { it.address } to it.address }
                 MainActivity.approveRoute(missing)?.let { return it }
                 if (le && liveBuds().isNotEmpty()) return ""
+                // A2DP may be rejected while another host streams LE. Bring up
+                // the Classic profiles for MDR, but don't require A2DP for RFCOMM.
+                if (le && !classicUp()) {
+                    request(classic, "connect")
+                    Thread.sleep(1800)
+                    return if (liveBuds().isEmpty()) "MODE" else ""
+                }
                 if (!le) {
-                    Xm4LowLatency.release(ctx)
+                    Xm4LowLatency.release(ctx, "classic_switch")
                     // A group disconnect is asynchronous. DISCONNECTING is not
                     // permission to start A2DP, even if both buds left CONNECTED.
                     if (!leDown()) {
@@ -901,7 +936,7 @@ object BluetoothBridge {
                 return "MODE"
             }
             if (le) Xm4LowLatency.armFromForeground(ctx, pendingConnect = true)
-            else Xm4LowLatency.release(ctx)
+            else Xm4LowLatency.release(ctx, "classic_switch")
             if (ready()) return ""
             Xm4AutoReconnect.setClassicPreferred(ctx, !le)
             val heldFocus = if (le) holdTransientAudioFocus(ctx) else null
@@ -911,19 +946,51 @@ object BluetoothBridge {
                 var stable = 0
                 var lastRequest: Xm4Join? = null
                 var lastRequestMs = 0L
+                var firstJoinMs: Long? = null
+                val startedMs = SystemClock.elapsedRealtime()
+                var sawLiveBud = liveBuds().isNotEmpty()
                 val deadlineMs = SystemClock.elapsedRealtime() + 24_000L
                 while (SystemClock.elapsedRealtime() < deadlineMs) {
                     val now = SystemClock.elapsedRealtime()
                     val next = if (le) {
+                        val left = EarbudLinkReceiver.leConnected(requireNotNull(budL))
+                        val right = EarbudLinkReceiver.leConnected(requireNotNull(budR))
+                        sawLiveBud = sawLiveBud || left || right
                         nextXm4Join(
-                            classicUp() || isDeviceConnected(classic),
-                            EarbudLinkReceiver.leConnected(requireNotNull(budL)),
-                            EarbudLinkReceiver.leConnected(requireNotNull(budR))
+                            classicUp() || (isDeviceConnected(classic) && (allowRetry || now - startedMs < 2500)),
+                            left, right
                         )
                     } else {
                         nextXm4ClassicJoin(liveBuds().isNotEmpty(), leDown(), classicUp())
                     }
-                    if (next != lastRequest || now - lastRequestMs >= 4000L) {
+                    if (le) {
+                        if (allowRetry && !sawLiveBud && firstJoinMs == null &&
+                            next == Xm4Join.DROP_CLASSIC && now - startedMs >= 2500 && leDown()) {
+                            Log.i(TAG, "XM4 Classic link persisted after profile disconnect")
+                            Xm4LowLatency.release(ctx, "classic_persisted")
+                            return "XM4_LE_UNREACHABLE"
+                        }
+                        if (next == Xm4Join.CONNECT_RIGHT || next == Xm4Join.CONNECT_LEFT) {
+                            val start = firstJoinMs ?: now.also { firstJoinMs = it }
+                            if (retryXm4Discovery(allowRetry, now - start, sawLiveBud, leDown())) {
+                                Log.i(
+                                    TAG,
+                                    "XM4 LE unreachable after ${now - start}ms " +
+                                        "L=${EarbudLinkReceiver.leConnected(requireNotNull(budL))} " +
+                                        "R=${EarbudLinkReceiver.leConnected(requireNotNull(budR))} " +
+                                        "classic=${classicUp()}"
+                                )
+                                Xm4LowLatency.release(ctx, "xm4_unreachable")
+                                return "XM4_LE_UNREACHABLE"
+                            }
+                        }
+                    }
+                    val targetConnecting = when (next) {
+                        Xm4Join.CONNECT_LEFT -> budL != null && EarbudLinkReceiver.leConnecting(budL)
+                        Xm4Join.CONNECT_RIGHT -> budR != null && EarbudLinkReceiver.leConnecting(budR)
+                        else -> false
+                    }
+                    if (shouldIssueXm4Request(next, lastRequest, now - lastRequestMs, targetConnecting)) {
                         lastRequest = next
                         lastRequestMs = now
                         when (next) {
@@ -939,8 +1006,15 @@ object BluetoothBridge {
                     stable = if (ready()) stable + 1 else 0
                     if (stable >= 5) return ""
                 }
-                if (le && liveBuds().isEmpty()) Xm4LowLatency.release(ctx)
-                return if (le) "LE 오디오 연결을 확인하지 못했습니다. LE 오디오 설정과 양쪽 등록을 확인하세요."
+                Log.w(
+                    TAG,
+                    "XM4 route timeout le=$le sawLiveBud=$sawLiveBud classic=${classicUp()} " +
+                        "L=${budL?.let { EarbudLinkReceiver.leConnected(it) }} " +
+                        "R=${budR?.let { EarbudLinkReceiver.leConnected(it) }}"
+                )
+                if (le && liveBuds().isEmpty()) Xm4LowLatency.release(ctx, "xm4_timeout")
+                return if (le && !sawLiveBud) "양쪽 이어버드가 응답하지 않습니다. PC 등 다른 기기의 LE 오디오 연결을 해제해 주세요."
+                else if (le) "LE 오디오 연결을 확인하지 못했습니다. LE 오디오 설정과 양쪽 등록을 확인하세요."
                 else "일반 블루투스 연결을 확인하지 못했습니다."
             } finally {
                 releaseTransientAudioFocus(heldFocus)

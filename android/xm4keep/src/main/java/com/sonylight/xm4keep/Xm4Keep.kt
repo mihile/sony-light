@@ -42,6 +42,7 @@ internal object KeepContract {
     const val ACTION_CANCEL_RELEASE = "com.sonylight.xm4keep.action.CANCEL_RELEASE"
     const val EXTRA_CODEC_75MS = "codec_75ms"
     const val EXTRA_PENDING_CONNECT = "pending_connect"
+    const val EXTRA_RELEASE_REASON = "release_reason"
     const val EXTRA_XM4_MACS = "xm4_macs"
     const val CHANNEL_KEEP = "xm4_le_keep"
     const val NOTIF_KEEP_ID = 4101
@@ -87,6 +88,11 @@ internal object KeepContract {
         action == ACTION_REQUEST_RELEASE -> ReleaseStep.ASK_CONFIRM
         action == ACTION_CONFIRM_RELEASE -> ReleaseStep.RELEASE_NOW
         else -> ReleaseStep.KEEP_NORMAL
+    }
+
+    fun resolveReleaseReason(action: String?, requestedReason: String?): String = when {
+        action == ACTION_RELEASE -> requestedReason?.takeIf { it.isNotBlank() } ?: "auto_release"
+        else -> "manual_release"
     }
 
     fun matchesXm4Bud(name: String?, address: String?, targetMacs: Set<String>): Boolean =
@@ -352,7 +358,12 @@ class KeepService : Service() {
                 when (KeepContract.nextReleaseStep(intent.action, codec75ms)) {
                     KeepContract.ReleaseStep.ASK_CONFIRM -> setConfirmingRelease(true)
                     KeepContract.ReleaseStep.KEEP_NORMAL -> setConfirmingRelease(false)
-                    KeepContract.ReleaseStep.RELEASE_NOW -> stopAndExit("manual_release")
+                    KeepContract.ReleaseStep.RELEASE_NOW -> stopAndExit(
+                        KeepContract.resolveReleaseReason(
+                            intent.action,
+                            intent.getStringExtra(KeepContract.EXTRA_RELEASE_REASON)
+                        )
+                    )
                 }
                 return START_NOT_STICKY
             }

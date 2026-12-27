@@ -209,6 +209,16 @@ mod jni_bridge {
         }).unwrap_or(false)
     }
 
+    pub fn can_rediscover_xm4(right: &str, left: &str) -> bool {
+        with_bridge(|env, cls| {
+            let r = env.new_string(right).map_err(|e| e.to_string())?;
+            let l = env.new_string(left).map_err(|e| e.to_string())?;
+            env.call_static_method(cls, "canRediscoverXm4", "(Ljava/lang/String;Ljava/lang/String;)Z",
+                &[JValue::Object(&r), JValue::Object(&l)])
+                .and_then(|v| v.z()).map_err(|e| e.to_string())
+        }).unwrap_or(false)
+    }
+
     pub fn remember_xm4_le_macs(r_mac: &str, l_mac: &str) {
         let _ = with_bridge(|env, cls| {
             let jr = env.new_string(r_mac).map_err(|e| e.to_string())?;
@@ -254,10 +264,14 @@ mod jni_bridge {
     }
 
     pub fn select_xm4_route(mac: &str, le: bool, prepare: bool) -> Result<bool, String> {
+        select_xm4_route_inner(mac, le, prepare, false)
+    }
+
+    pub fn select_xm4_route_inner(mac: &str, le: bool, prepare: bool, allow_retry: bool) -> Result<bool, String> {
         with_bridge(|env, cls| {
             let mac = env.new_string(mac).map_err(|e| e.to_string())?;
-            let value = env.call_static_method(cls, "selectXm4Route", "(Ljava/lang/String;ZZ)Ljava/lang/String;",
-                &[JValue::Object(&mac), JValue::Bool(le.into()), JValue::Bool(prepare.into())])
+            let value = env.call_static_method(cls, "selectXm4Route", "(Ljava/lang/String;ZZZ)Ljava/lang/String;",
+                &[JValue::Object(&mac), JValue::Bool(le.into()), JValue::Bool(prepare.into()), JValue::Bool(allow_retry.into())])
                 .and_then(|v| v.l()).map_err(|e| e.to_string())?;
             let result: JString = value.into();
             let error: String = env.get_string(&result).map_err(|e| e.to_string())?.into();
@@ -852,16 +866,43 @@ fn open_bridge_session(classic_mac: &str, label: &str) -> Result<MdrSession, Str
     Ok(session)
 }
 
+fn should_abort_xm4_classic_retry(fast_fail: bool, quick_drops: u8) -> bool {
+    fast_fail && quick_drops >= 2
+}
+
 fn open_xm4_classic_session(mac: &str, require_le_flag: bool) -> Result<MdrSession, String> {
+    open_xm4_classic_session_inner(mac, require_le_flag, false)
+}
+
+fn open_xm4_classic_session_inner(
+    mac: &str,
+    require_le_flag: bool,
+    fast_fail: bool,
+) -> Result<MdrSession, String> {
+    let mut quick_drops: u8 = 0;
     for attempt in 0..4 {
         let label = jni_bridge::connect_with_exclude(mac, "")?;
+        let started = Instant::now();
         match open_bridge_session(mac, &label) {
             Ok(s) if s.state.battery.has_live_pair() && (!require_le_flag || s.state.le_audio.is_some()) => {
                 return Ok(s);
             }
             other => {
-                log::warn!("XM4 classic handshake {attempt}: {:?}", other.err());
+                let elapsed = started.elapsed();
+                if other.is_err() && elapsed < Duration::from_millis(500) {
+                    quick_drops = quick_drops.saturating_add(1);
+                } else {
+                    quick_drops = 0;
+                }
+                log::warn!(
+                    "XM4 classic handshake {attempt} ({}ms, quick_drops={quick_drops}): {:?}",
+                    elapsed.as_millis(),
+                    other.err()
+                );
                 jni_bridge::disconnect();
+                if should_abort_xm4_classic_retry(fast_fail, quick_drops) {
+                    return Err("이어버드가 제어 채널을 즉시 종료했습니다.".into());
+                }
                 if attempt < 3 {
                     thread::sleep(Duration::from_millis(1900));
                 }
@@ -918,7 +959,17 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
         return Ok(false);
     }
     if needs_mode && route != AudioRoute::Classic {
-        let mut s = open_xm4_classic_session(mac, true)?;
+        let fast_fail = le && jni_bridge::xm4_pair_registered();
+        let mut s = match open_xm4_classic_session_inner(mac, true, fast_fail) {
+            Ok(s) => s,
+            Err(e) if le && jni_bridge::xm4_pair_registered() => {
+                log::warn!("XM4 MDR unavailable, trying bonded LE group directly: {e}");
+                jni_bridge::disconnect();
+                jni_bridge::select_xm4_route(mac, true, false)?;
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
         if le {
             s = ensure_xm4_le_prepped(mac, s, true)?;
         }
@@ -944,7 +995,27 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
     }
     // PERI_SET_STATUS only enters Classic discovery. It does not start LE set advertising.
     if setup { return Ok(false); }
-    jni_bridge::select_xm4_route(mac, le, false)?;
+    match jni_bridge::select_xm4_route_inner(mac, le, false, le && needs_mode) {
+        Err(e) if le && e == "XM4_LE_UNREACHABLE" => {
+            // An enabled LE flag doesn't mean the buds are advertising to this host.
+            // Recheck both links before requesting discovery once. Keep existing bonds.
+            log::info!("XM4 LE group unreachable; checking Classic for discovery retry");
+            if jni_bridge::select_xm4_route(mac, true, true)? {
+                let s = open_xm4_classic_session(mac, true)?;
+                let result = if s.state.le_audio == Some(true) && s.state.xm4_le_macs.as_ref()
+                    .is_some_and(|(r, l)| jni_bridge::can_rediscover_xm4(r, l)) {
+                    start_xm4_le_pairing(s)
+                } else {
+                    // The group may have rejoined while Classic MDR was opening.
+                    Ok(())
+                };
+                jni_bridge::disconnect();
+                result?;
+            }
+            jni_bridge::select_xm4_route(mac, true, false)?;
+        }
+        other => { other?; }
+    }
     if route == AudioRoute::DisableLe {
         for attempt in 0..3 {
             if attempt > 0 { thread::sleep(Duration::from_secs(2)); }

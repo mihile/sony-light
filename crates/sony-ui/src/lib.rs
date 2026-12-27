@@ -258,6 +258,7 @@ pub trait SonyBackend {
     fn state(&self) -> &DeviceState;
     fn is_connecting(&self) -> bool;
     fn last_error(&self) -> Option<&str>;
+    fn xm4_route_issue(&self) -> Option<&'static str> { None }
     fn clear_error(&mut self);
     fn shizuku_state(&self) -> ShizukuState { ShizukuState::default() }
     fn set_shizuku_enabled(&mut self, _enabled: bool) {}
@@ -1657,6 +1658,11 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                 "블루투스 연결 안 됨"
                             };
                             ui.label(RichText::new(connection).size(11.0).color(TEXT_MUTED));
+                            if xm4 && !self.backend.is_connecting() {
+                                if let Some(issue) = self.backend.xm4_route_issue() {
+                                    ui.label(RichText::new(issue).size(11.0).color(egui::Color32::from_rgb(224, 169, 86)));
+                                }
+                            }
                             ui.label(RichText::new("제어 대기").size(11.0).color(SONY_BLUE));
                             ui.label(RichText::new(&dev.mac).size(11.0).color(TEXT_MUTED));
                         });

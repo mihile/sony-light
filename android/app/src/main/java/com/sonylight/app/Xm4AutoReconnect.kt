@@ -64,6 +64,12 @@ internal object Xm4AutoReconnect {
         !xm6Connected &&
         (lastAttemptMs <= 0L || nowMs < lastAttemptMs || nowMs - lastAttemptMs >= cooldownMs)
 
+    internal fun shouldFollowUpPeer(
+        initialBudStillAlive: Boolean,
+        peerConnected: Boolean,
+        peerWasConnected: Boolean
+    ): Boolean = initialBudStillAlive && !peerConnected && !peerWasConnected
+
     internal fun hasBtScan(context: Context): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) ==
@@ -222,16 +228,30 @@ internal object Xm4AutoReconnect {
                 val r1 = runCatching { BluetoothDevice::class.java.getMethod("connect").invoke(budR) }
                     .getOrElse { it.javaClass.simpleName }
                 Log.i(TAG, "XM4 General Announcement seen -> initial connect=$r1")
-                runCatching { Thread.sleep(1500) }
-                val r2Connected = runCatching {
+                fun gattConnected(addr: String) = runCatching {
                     bm.getConnectedDevices(BluetoothProfile.GATT).any {
-                        it.address.equals(budL.address, true)
+                        it.address.equals(addr, true)
                     }
                 }.getOrDefault(false)
-                if (!r2Connected) {
+                var sawR = false
+                var sawL = false
+                var rAlive = true
+                var lConnected = false
+                repeat(6) {
+                    runCatching { Thread.sleep(250) }
+                    val rNow = gattConnected(budR.address)
+                    val lNow = gattConnected(budL.address)
+                    sawR = sawR || rNow
+                    sawL = sawL || lNow
+                    lConnected = lNow
+                    rAlive = rNow || !sawR
+                }
+                if (shouldFollowUpPeer(rAlive, lConnected, sawL)) {
                     val r2 = runCatching { BluetoothDevice::class.java.getMethod("connect").invoke(budL) }
                         .getOrElse { it.javaClass.simpleName }
                     Log.i(TAG, "XM4 peer follow-up connect=$r2")
+                } else {
+                    Log.i(TAG, "XM4 peer follow-up skipped rAlive=$rAlive lNow=$lConnected sawL=$sawL")
                 }
             } finally {
                 pending.finish()

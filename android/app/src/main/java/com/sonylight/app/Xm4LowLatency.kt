@@ -21,9 +21,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.provider.Settings
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresApi
-import rikka.shizuku.Shizuku
 
 private const val TAG = "SonyLightXm4LL"
 
@@ -42,12 +42,16 @@ internal object Xm4LowLatency {
     internal const val ACTION_KEEP = "com.sonylight.xm4keep.action.KEEP"
     internal const val ACTION_RELEASE = "com.sonylight.xm4keep.action.RELEASE"
     internal const val EXTRA_PENDING_CONNECT = "pending_connect"
+    internal const val EXTRA_RELEASE_REASON = "release_reason"
     internal const val EXTRA_CODEC_75MS = "codec_75ms"
     internal const val EXTRA_XM4_MACS = "xm4_macs"
 
     private const val CHANNEL_PROMPT = "xm4_le_arm"
     private const val NOTIF_PROMPT_ID = 4102
     private const val FOREGROUND_SETTLE_MS = 220L
+    internal const val ACL_BURST_DEBOUNCE_MS = 3_000L
+
+    @Volatile private var lastAclHandledMs: Long = 0L
 
     private val xm4LePattern = Regex("""^WF-1000XM4\s*\(LE Audio\)(?:_[LR])?$""", RegexOption.IGNORE_CASE)
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -62,25 +66,30 @@ internal object Xm4LowLatency {
         ALREADY_LOCKED,
         HELPER_MISSING,
         START_ACTIVITY_NOW,
-        START_VIA_SHIZUKU,
         POST_NOTIFICATION
     }
 
+    // `am start` via Shizuku runs as uid 2000 (shell), which cannot hold the signature
+    // permission `com.sonylight.permission.XM4_KEEP`, so fall back to POST_NOTIFICATION.
     internal fun decideArmAction(
         helperInstalled: Boolean,
         keeperRunning: Boolean,
         uidImportance: Int,
-        canDrawOverlays: Boolean,
-        shizukuReady: Boolean
+        canDrawOverlays: Boolean
     ): ColdAction = when {
         !helperInstalled -> ColdAction.HELPER_MISSING
         keeperRunning -> ColdAction.ALREADY_LOCKED
         uidImportance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND ||
             uidImportance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE ||
             canDrawOverlays -> ColdAction.START_ACTIVITY_NOW
-        shizukuReady -> ColdAction.START_VIA_SHIZUKU
         else -> ColdAction.POST_NOTIFICATION
     }
+
+    internal fun shouldHandleAclBurst(
+        nowMs: Long,
+        lastHandledMs: Long,
+        debounceMs: Long = ACL_BURST_DEBOUNCE_MS
+    ): Boolean = lastHandledMs <= 0L || nowMs < lastHandledMs || nowMs - lastHandledMs >= debounceMs
 
     internal fun isHelperInstalled(context: Context): Boolean = runCatching {
         context.packageManager.getPackageInfo(HELPER_PKG, 0)
@@ -153,7 +162,7 @@ internal object Xm4LowLatency {
             if (isXm4LeConnected(appCtx)) {
                 armFromForeground(appCtx, pendingConnect = false)
             } else if (isXm6LeConnected(appCtx)) {
-                release(appCtx)
+                release(appCtx, "xm6_connected")
             }
         }, FOREGROUND_SETTLE_MS)
     }
@@ -178,7 +187,7 @@ internal object Xm4LowLatency {
     }
 
     /** Called when user switches XM4 back to Classic audio or when XM6 connects. */
-    fun release(context: Context) {
+    fun release(context: Context, reason: String = "auto_release") {
         if (Build.VERSION.SDK_INT < 33) return
         val appCtx = context.applicationContext
         cancelPromptNotification(appCtx)
@@ -189,6 +198,7 @@ internal object Xm4LowLatency {
                     Intent()
                         .setComponent(ComponentName(HELPER_PKG, HELPER_KEEP_SERVICE))
                         .setAction(ACTION_RELEASE)
+                        .putExtra(EXTRA_RELEASE_REASON, reason)
                 )
             }.onFailure { Log.w(TAG, "Release helper failed: ${it.javaClass.simpleName}") }
         }
@@ -198,16 +208,18 @@ internal object Xm4LowLatency {
     @RequiresApi(33)
     fun onXm4AclConnected(context: Context) {
         if (!hasBtConnect(context)) return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!shouldHandleAclBurst(nowMs, lastAclHandledMs)) {
+            Log.d(TAG, "XM4 LE ACL burst debounced")
+            return
+        }
+        lastAclHandledMs = nowMs
         val appCtx = context.applicationContext
-        val shizukuReady = runCatching {
-            Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
         val action = decideArmAction(
             helperInstalled = isHelperInstalled(appCtx),
             keeperRunning = isKeeperProcessRunning(appCtx),
             uidImportance = currentUidImportance(appCtx),
-            canDrawOverlays = Settings.canDrawOverlays(appCtx),
-            shizukuReady = shizukuReady
+            canDrawOverlays = Settings.canDrawOverlays(appCtx)
         )
         Log.i(TAG, "XM4 LE ACL connected -> action=$action")
         when (action) {
@@ -219,12 +231,6 @@ internal object Xm4LowLatency {
             ColdAction.START_ACTIVITY_NOW -> {
                 cancelPromptNotification(appCtx)
                 if (!launchArmActivity(appCtx, pendingConnect = true)) {
-                    postPromptNotification(appCtx, pendingConnect = true)
-                }
-            }
-            ColdAction.START_VIA_SHIZUKU -> {
-                cancelPromptNotification(appCtx)
-                if (!launchArmActivityViaShizuku(appCtx, pendingConnect = true)) {
                     postPromptNotification(appCtx, pendingConnect = true)
                 }
             }
@@ -244,7 +250,7 @@ internal object Xm4LowLatency {
         mainHandler.postDelayed({
             if (!isXm4LeConnected(appCtx)) {
                 cancelPromptNotification(appCtx)
-                release(appCtx)
+                release(appCtx, "xm4_disconnected")
             }
         }, 1200L)
     }
@@ -283,33 +289,6 @@ internal object Xm4LowLatency {
             true
         }.getOrElse {
             Log.w(TAG, "launchArmActivity failed: ${it.javaClass.simpleName}")
-            false
-        }
-
-    private fun launchArmActivityViaShizuku(context: Context, pendingConnect: Boolean): Boolean =
-        runCatching {
-            val codec75 = ShizukuCodec.is75msPreferred(context)
-            val macsCsv = xm4MacList(context).joinToString(",")
-            val method = Shizuku::class.java.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java
-            )
-            method.isAccessible = true
-            val cmd = arrayOf(
-                "am", "start",
-                "-n", "$HELPER_PKG/$HELPER_ARM_ACTIVITY",
-                "--ez", EXTRA_PENDING_CONNECT, pendingConnect.toString(),
-                "--ez", EXTRA_CODEC_75MS, codec75.toString(),
-                "--esal", EXTRA_XM4_MACS, macsCsv
-            )
-            val proc = method.invoke(null, cmd, null, null) as java.lang.Process
-            val rc = proc.waitFor()
-            Log.i(TAG, "launchArmActivityViaShizuku exit=$rc")
-            rc == 0
-        }.getOrElse {
-            Log.w(TAG, "launchArmActivityViaShizuku failed: ${it.javaClass.simpleName}")
             false
         }
 
