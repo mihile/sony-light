@@ -872,10 +872,25 @@ pub fn draw_connect_tab(
     requested_route: &mut Option<crate::AudioRoute>,
     shizuku_state: crate::ShizukuState,
     next_xm4_75ms_codec: &mut Option<bool>,
+    speaker_route: bool,
+    open_xm6_settings: &mut bool,
     actions: &mut Vec<DeviceAction>,
     toast: &mut Option<String>,
 ) {
     let is_xm4 = crate::normalize_sony_name(&state.model_name).eq_ignore_ascii_case("WF-1000XM4");
+    let is_xm6 = crate::normalize_sony_name(&state.model_name).eq_ignore_ascii_case("WF-1000XM6");
+    let speaker_route = speaker_route && is_xm6;
+    if speaker_route {
+        card(ui, |ui| {
+            ui.label(RichText::new("현재 출력 · 휴대폰 스피커").strong().color(SONY_AMBER));
+            ui.label(RichText::new("XM6로 소리가 안 나오면 블루투스 설정에서 XM6의 오디오를 켠 뒤 LE 오디오를 다시 켜세요. 재생이 잠시 멈출 수 있습니다.").size(12.0));
+            ui.add_space(6.0);
+            if gold_button(ui, "블루투스 설정 열기", ui.available_width()) {
+                *open_xm6_settings = true;
+            }
+        });
+        ui.add_space(10.0);
+    }
     if crate::normalize_sony_name(&state.model_name).eq_ignore_ascii_case("WF-1000XM6") {
         let codec = state.audio_codec.split_whitespace().next();
         if xm6_show_pairing_tip(state) {
@@ -1176,12 +1191,12 @@ pub fn draw_connect_tab(
                                             {
                                                 ("잠금 확인 중", SONY_AMBER)
                                             } else if hw_locked {
-                                                ("재생 중 · 잠금", SONY_AMBER)
+                                                (if is_xm6 { "선택됨 · 잠금" } else { "재생 중 · 잠금" }, SONY_AMBER)
                                             } else {
-                                                ("재생 중 · 잠금 적용 중", SONY_AMBER)
+                                                (if is_xm6 { "선택됨 · 잠금 적용 중" } else { "재생 중 · 잠금 적용 중" }, SONY_AMBER)
                                             }
                                         } else if dev.is_playback_device {
-                                            ("재생 중", accent)
+                                            (if is_xm6 { "선택됨" } else { "재생 중" }, accent)
                                         } else if dev.connected && is_locked {
                                             ("연결됨 · 잠금 대기", SONY_AMBER)
                                         } else if dev.connected {

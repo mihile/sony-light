@@ -55,14 +55,17 @@ try {
         }
         Push-Location (Join-Path $Root "android")
         try {
-            $Task = if ($Release) { "assembleRelease" } else { "assembleDebug" }
-            & .\gradlew.bat $Task
+            $AppTask = if ($Release) { ":app:assembleRelease" } else { ":app:assembleDebug" }
+            $HelperTask = if ($Release) { ":xm4keep:assembleRelease" } else { ":xm4keep:assembleDebug" }
+            & .\gradlew.bat $AppTask $HelperTask
             if ($LASTEXITCODE -ne 0) { throw "Gradle build failed" }
         } finally {
             Pop-Location
         }
         $ApkPath = Join-Path $Root "android\app\build\outputs\apk\$ApkDir\app-$ApkDir.apk"
+        $HelperApkPath = Join-Path $Root "android\xm4keep\build\outputs\apk\$ApkDir\xm4keep-$ApkDir.apk"
         Write-Host "APK Ready: $ApkPath" -ForegroundColor Green
+        Write-Host "Helper APK Ready: $HelperApkPath" -ForegroundColor Green
     }
 } finally {
     Pop-Location

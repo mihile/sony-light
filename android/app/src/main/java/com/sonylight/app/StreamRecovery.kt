@@ -11,6 +11,8 @@ import android.companion.CompanionDeviceManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.SystemClock
@@ -38,6 +40,15 @@ internal class StreamRecovery(
     private var current: List<BluetoothDevice> = emptyList()
     private var profile: BluetoothLeAudio? = null
     private var group = -1
+    private val media = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+    @Volatile var speakerRoute = false
+        private set
+
+    private fun onSpeaker(pair: List<Bud>, charging: Boolean): Boolean {
+        val output = audio.getAudioDevicesForAttributes(media).singleOrNull()
+        return speakerFallback(pair, output?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            audio.mode == AudioManager.MODE_NORMAL, charging)
+    }
     var busy = false
         private set
     @Volatile var snapshot: StreamHealth? = null
@@ -116,6 +127,7 @@ internal class StreamRecovery(
     }
 
     fun reset() {
+        speakerRoute = false
         cancelDetection()
         snapshot = null
         knownPair = null
@@ -138,6 +150,7 @@ internal class StreamRecovery(
         group = pair[0].group
         profile = le
         if (busy) return
+        speakerRoute = onSpeaker(pair, charging)
         val now = SystemClock.elapsedRealtime()
         if (pair.any { it.connected != true }) {
             cancelDetection()

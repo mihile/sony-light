@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "SonyLight"
-include(":app")
+include(":app", ":xm4keep")

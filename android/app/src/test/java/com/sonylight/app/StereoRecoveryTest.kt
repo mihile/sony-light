@@ -8,6 +8,18 @@ class StereoRecoveryTest {
     private val l = Bud("L", 1, true)
     private val r = Bud("R", 1, true)
     private val healthy = listOf(l, r)
+
+    @Test fun speakerFallbackRequiresTwoDistinctConnectedBudsAndNormalSpeakerOutput() {
+        assertTrue(speakerFallback(healthy, true, true, false))
+        assertFalse(speakerFallback(healthy, false, true, false))
+        assertFalse(speakerFallback(healthy, true, false, false))
+        assertFalse(speakerFallback(healthy, true, true, true))
+        for (pair in listOf(leftOut, rightOut, listOf(l), listOf(l, l),
+            listOf(l, r.copy(group = 2)), listOf(l, r.copy(connected = null)),
+            healthy.map { it.copy(group = -1) })) {
+            assertFalse(speakerFallback(pair, true, true, false))
+        }
+    }
     private val leftOut = listOf(l.copy(connected = false), r)
     private val rightOut = listOf(l, r.copy(connected = false))
     private fun tick(t: Long, pair: List<Bud>, phone: Boolean = true) =

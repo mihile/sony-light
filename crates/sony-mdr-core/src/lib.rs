@@ -449,57 +449,34 @@ mod tests {
     }
 
     #[test]
-    fn le_audio_0x03_rejection_triggers_automatic_force_handoff() {
+    fn xm6_rejected_switch_keeps_both_hosts_connected_until_explicit_force() {
         let mut session = MdrSession::new();
         let mut dev = VirtualSonyDevice::new_wf1000xm6();
-        let init = session.start_handshake("LE Audio Fallback Test");
+        dev.model_name = "WF-1000XM6".into();
+        let init = session.start_handshake("Android BLE GATT");
         exchange(&mut session, &mut dev, init);
 
-        let request = session.apply_action(DeviceAction::MultipointSwitchPlayback(
-            "DD:EE:FF:44:55:66".into(),
-        ));
+        let phone = "DD:EE:FF:44:55:66";
+        let pc = "AA:BB:CC:11:22:33";
+        let request = session.apply_action(DeviceAction::MultipointSwitchPlayback(phone.into()));
         let sent = unpack_frame(&request[0]).unwrap();
         assert!(sent.payload.starts_with(&[0x3C, 0x01]));
-        session.on_bytes_received(&frame::pack_ack(sent.seq));
-        // Inject a synthetic WF-1000XM6 LE Audio 0x03 (FAIL_A2DP_NOT_CONNECT) reply targeting Galaxy S25
-        let mut reject_payload = vec![0x3D, 0x01, 0x03];
-        reject_payload.extend_from_slice(b"DD:EE:FF:44:55:66");
-        let frame = pack_frame(DataType::DataMdrNo2, 0, &reject_payload);
-        let outgoing = session.on_bytes_received(&frame);
+        assert!(session.on_bytes_received(&frame::pack_ack(sent.seq)).is_empty());
+        let mut rejection = vec![0x3D, 1, 3];
+        rejection.extend_from_slice(phone.as_bytes());
+        let replies = session.on_bytes_received(&pack_frame(DataType::DataMdrNo2, 0, &rejection));
+        exchange(&mut session, &mut dev, replies);
+        let mp = &session.state.multipoint;
+        assert!(mp.last_switch_error);
+        assert!(mp.devices.iter().any(|d| d.mac == pc && d.is_playback_device));
+        assert_eq!(mp.devices.iter().filter(|d| d.connected).count(), 2);
+        assert!(!session.lock_timer_pending());
 
-        // Session must automatically initiate force-handoff (no blocking error state)
-        assert!(!session.state.multipoint.last_switch_error);
-        assert!(session
-            .state
-            .multipoint
-            .last_switch_notice
-            .as_deref()
-            .unwrap_or("")
-            .contains("자동 재연결"));
-        // Verify a DISCONNECT packet (0x3C, 0x02, 0x00, blocking_mac) is queued/sent
-        let mut saw_disconnect = false;
-        let mut all_frames = outgoing;
-        let mut guard = 0;
-        while !all_frames.is_empty() && guard < 16 {
-            guard += 1;
-            let mut next = Vec::new();
-            for raw in all_frames {
-                if let Ok(f) = unpack_frame(&raw) {
-                    if f.data_type == DataType::DataMdrNo2
-                        && f.payload.starts_with(&[0x3C, 0x02, 0x00])
-                        && f.payload[3..20] == *b"AA:BB:CC:11:22:33"
-                    {
-                        saw_disconnect = true;
-                    }
-                }
-                let rx = dev.feed(&raw);
-                if !rx.is_empty() {
-                    next.extend(session.on_bytes_received(&rx));
-                }
-            }
-            all_frames = next;
-        }
-        assert!(saw_disconnect, "Expected automatic force-handoff DISCONNECT of blocking device");
+        let force = session.apply_action(DeviceAction::MultipointForceSwitch {
+            blocking_mac: pc.into(),
+        });
+        let packet = unpack_frame(force.first().expect("explicit force queues a disconnect")).unwrap();
+        assert_eq!(packet.payload, [&[0x3C, 2, 0][..], pc.as_bytes()].concat());
     }
 
     #[test]

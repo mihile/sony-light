@@ -283,6 +283,10 @@ object BluetoothBridge {
     fun takeOpenStreamRecovery(): Boolean = MainActivity.takeOpenRecoveryRequest()
 
     @JvmStatic
+    fun xm6SpeakerRoute(): Boolean =
+        Build.VERSION.SDK_INT >= 33 && EarbudLinkReceiver.streams()?.speakerRoute == true
+
+    @JvmStatic
     fun getStreamRecoveryState(): String =
         if (Build.VERSION.SDK_INT >= 33) {
             appContext?.let { RecoverySettings.stateString(it) } ?: "0|0|0|0|0|||0|대기 중"

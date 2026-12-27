@@ -340,6 +340,13 @@ mod jni_bridge {
         });
     }
 
+    pub fn xm6_speaker_route() -> bool {
+        with_bridge(|env, cls| {
+            env.call_static_method(cls, "xm6SpeakerRoute", "()Z", &[])
+                .and_then(|v| v.z()).map_err(|e| e.to_string())
+        }).unwrap_or(false)
+    }
+
     pub fn take_open_stream_recovery() -> bool {
         with_bridge(|env, cls| {
             env.call_static_method(cls, "takeOpenStreamRecovery", "()Z", &[])
@@ -1529,6 +1536,7 @@ impl SonyBackend for AndroidBackend {
             }
         });
     }
+    fn xm6_speaker_route(&self) -> bool { jni_bridge::xm6_speaker_route() }
     fn reconnect_stream_bud(&mut self, mac: String) {
         let tx = self.toast_tx.clone();
         let ctx = self.ctx.clone();
@@ -1743,10 +1751,10 @@ impl SonyBackend for AndroidBackend {
                             monitoring = watch_lock;
                             jni_bridge::set_xm6_monitor(monitoring);
                         }
-                        if monitoring && bg && session.is_idle() && !session.lock_timer_pending()
+                        if monitoring && session.is_idle() && !session.lock_timer_pending()
                             && jni_bridge::take_lock_refresh()
                         {
-                            log::info!("XM6 background playback event, checking source and lock");
+                            log::info!("XM6 playback event, checking source and lock");
                             for pkt in session.apply_action(DeviceAction::RefreshMultipoint) {
                                 if let Err(e) = jni_bridge::write_bytes(&pkt) {
                                     link_lost_reason = Some((e, false));

@@ -26,7 +26,7 @@ class Xm6LockService : Service() {
         @Volatile private var requested = false
         private var started = false
         private val check = Runnable {
-            if (requested && !BluetoothBridge.isAppInForeground()) {
+            if (requested) {
                 refresh.set(true)
                 BluetoothBridge.wakeReader()
             }
@@ -58,12 +58,11 @@ class Xm6LockService : Service() {
         }
 
         fun playbackChanged() {
-            if (!requested || BluetoothBridge.isAppInForeground()) return
-            main.removeCallbacks(check)
+            if (!requested || main.hasCallbacks(check)) return
             main.postDelayed(check, 450)
         }
 
-        fun takeRefresh() = refresh.getAndSet(false)
+        fun takeRefresh() = refresh.getAndSet(false).also { if (it) Log.d(TAG, "Checking lock after playback change") }
         fun monitoring() = requested
     }
 

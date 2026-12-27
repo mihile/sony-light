@@ -1620,6 +1620,9 @@ impl MdrSession {
                             .pending_lock_after_switch
                             .as_ref()
                             .is_some_and(|(mac, _)| mac == target_mac);
+                        if self.is_xm6() {
+                            log::info!("XM6 source reply code={res_code} requested={requested} restoring={restoring}");
+                        }
                         if !requested && !restoring {
                             // A delayed or peer-initiated result can only trigger a read.
                             // Never pause or disconnect the current playback device for it.
@@ -1645,14 +1648,14 @@ impl MdrSession {
                             self.last_multipoint_poll = Instant::now();
                         } else {
                             self.pending_lock_after_switch = None;
-                            // On 0x03 (FAIL_A2DP_NOT_CONNECT, e.g. LE Audio rejection), automatically
-                            // trigger a brief disconnect->reconnect force-handoff of the blocking device
-                            // (throttled to at most once per 12s) so 1-tap switching/locking still moves audio.
+                            // Legacy models may still use the throttled handoff on 0x03.
                             // Classic XM4 can report the ACL before the target A2DP profile is ready.
                             // Disconnecting the current host here also risks losing MDR control.
                             let xm4_lock = self.state.model_name.eq_ignore_ascii_case("WF-1000XM4")
                                 && self.state.multipoint.locked_playback_mac.as_ref() == Some(target_mac);
-                            let can_force = requested && !xm4_lock
+                            // On XM6 a rejected source selection must never silently
+                            // tear down the second host. Force switch is a separate action.
+                            let can_force = requested && !xm4_lock && !self.is_xm6()
                                 && res_code == 0x03
                                 && self
                                     .state
@@ -1734,6 +1737,21 @@ impl MdrSession {
                         // A truncated list must not confirm the previous cached route.
                         self.state.multipoint.route_received = had_route;
                         return immediate_tx;
+                    }
+                    // Correlate fresh XM6 replies with the independent Fast Pair
+                    // switch events. Never log device names or addresses.
+                    if option_env!("SONY_XM6_TRACE").is_some() && self.is_xm6()
+                        && (is_peri_list || is_src_switch_param)
+                    {
+                        let mp = &self.state.multipoint;
+                        let (active, _, _) = lock_snapshot(mp);
+                        log::info!(
+                            "XM6 PERI {:02x}/{:02x} value={:?} active={active:?} saved={:?} primary={}",
+                            frame.payload[0], frame.payload[1],
+                            if is_peri_list { frame.payload.last() } else { frame.payload.get(2) },
+                            active.map(|i| Some(&mp.devices[i].mac) == mp.locked_playback_mac.as_ref()),
+                            !self.secondary_ble,
+                        );
                     }
                     if self.state.multipoint.capabilities_received
                         && self.table2_retry_at.take().is_some()
@@ -1832,7 +1850,7 @@ impl MdrSession {
                                 let pv = self.pending_switch_verify.take().unwrap();
                                 self.state.multipoint.last_switch_error = false;
                                 self.state.multipoint.last_switch_notice = Some(format!(
-                                    "{} 기기로 재생 전환이 완료되었습니다.",
+                                    "이어폰이 {} 기기를 선택했습니다.",
                                     pv.target_name
                                 ));
                             } else if pv.query_sent {
@@ -1847,7 +1865,7 @@ impl MdrSession {
                                     .unwrap_or("기존 기기");
                                 self.state.multipoint.last_switch_error = true;
                                 self.state.multipoint.last_switch_notice = Some(format!(
-                                    "{holder}에서 오디오 스트림을 계속 점유 중이라 {}로 전환되지 않았습니다. 아래 버튼으로 기존 기기를 잠시 해제해 전환하세요.",
+                                    "이어폰에서 {holder} 기기가 계속 선택되어 있습니다. {} 선택을 확인하지 못했습니다.",
                                     pv.target_name
                                 ));
                             }

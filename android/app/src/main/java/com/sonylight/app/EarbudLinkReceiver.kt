@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioDeviceCallback
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.os.Build
@@ -90,6 +91,9 @@ class EarbudLinkReceiver : BroadcastReceiver() {
             return
         }
         if (!runCatching { bud.isXm6() }.getOrDefault(false)) return
+        if (intent.action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+            Xm4LowLatency.release(context)
+        }
         val cold = monitor == null
         val watcher = start(context)
         watcher.refresh()
@@ -143,8 +147,15 @@ private class StereoMonitor(private val context: Context) {
             Context.RECEIVER_EXPORTED)
         audio.registerAudioPlaybackCallback(object : AudioManager.AudioPlaybackCallback() {
             override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+                // A second player (including a silent track) can keep
+                // isMusicActive true across every YouTube pause and resume.
+                if (audio.mode == AudioManager.MODE_NORMAL) Xm6LockService.playbackChanged()
                 refresh()
             }
+        }, worker)
+        audio.registerAudioDeviceCallback(object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = refresh()
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = refresh()
         }, worker)
         adapter?.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
             override fun onServiceConnected(type: Int, proxy: BluetoothProfile) {

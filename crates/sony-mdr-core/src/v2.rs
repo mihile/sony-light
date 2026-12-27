@@ -1318,7 +1318,7 @@ pub fn handle_v2_t2_payload(
                     // until PERI_RET_PARAM / PERI_NTFY_PARAM confirms playback_id.
                     state.multipoint.last_switch_error = false;
                     state.multipoint.last_switch_notice =
-                        Some(format!("{target_name} 기기로 전환 응답 수신 — 실제 재생 상태 확인 중..."));
+                        Some(format!("이어폰이 {target_name} 전환 요청을 받았습니다. 선택 기기 확인 중…"));
                     let inq = if state.multipoint.with_cod {
                         t2::peri::PAIRING_WITH_COD
                     } else {

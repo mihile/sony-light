@@ -8,6 +8,7 @@
 /android/.kotlin/
 /android/build/
 /android/app/build/
+/android/xm4keep/build/
 /android/app/src/main/jniLibs/**/*.so
 *.apk
 *.aab

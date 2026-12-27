@@ -268,6 +268,7 @@ pub trait SonyBackend {
     fn set_stream_recovery_auto(&mut self, _enabled: bool) {}
     fn associate_stream_recovery(&mut self) {}
     fn reconnect_stream_bud(&mut self, _mac: String) {}
+    fn xm6_speaker_route(&self) -> bool { false }
     fn take_open_stream_recovery(&mut self) -> bool { false }
     fn xm4_needs_pairing(&self) -> bool { false }
     fn take_xm4_pairing_notice(&mut self) -> bool { false }
@@ -649,6 +650,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
         let mut next_shizuku_enabled: Option<bool> = None;
         let mut req_shizuku_permission = false;
         let mut next_xm4_75ms_codec: Option<bool> = None;
+        let mut open_xm6_settings = false;
         if let Some((mac, started, refreshed)) = self.removing.as_mut() {
             let mp = &self.backend.state().multipoint;
             if mp.route_received && !mp.devices.iter().any(|d| d.mac == *mac) {
@@ -941,6 +943,8 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                             &mut requested_route,
                                             shizuku_state,
                                             &mut next_xm4_75ms_codec,
+                                            self.backend.xm6_speaker_route(),
+                                            &mut open_xm6_settings,
                                             &mut pending_actions,
                                             &mut new_toast,
                                         );
@@ -1073,6 +1077,9 @@ impl<B: SonyBackend> SonyLightApp<B> {
         if req_shizuku_permission {
             self.backend.request_shizuku_permission();
             ctx.request_repaint();
+        }
+        if open_xm6_settings {
+            self.backend.open_bluetooth_settings();
         }
         if let Some(en) = next_xm4_75ms_codec {
             self.backend.set_xm4_75ms_codec(en);

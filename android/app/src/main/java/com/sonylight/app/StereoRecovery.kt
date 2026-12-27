@@ -3,6 +3,11 @@ package com.sonylight.app
 /** One observation per LE Audio endpoint, never inferred from the active MDR socket. */
 internal data class Bud(val address: String, val group: Int, val connected: Boolean?)
 
+internal fun speakerFallback(pair: List<Bud>, speakerOnly: Boolean, normal: Boolean, charging: Boolean) =
+    normal && !charging && speakerOnly && pair.size == 2 && pair[0].group >= 0 &&
+        !pair[0].address.equals(pair[1].address, true) &&
+        pair.all { it.group == pair[0].group && it.connected == true }
+
 /** Monotonic time. A phone can legitimately be using just one earbud for hours. */
 internal class StereoRecovery {
     data class Decision(val target: String? = null, val checkAfterMs: Long? = null)

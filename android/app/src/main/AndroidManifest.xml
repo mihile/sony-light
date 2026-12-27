@@ -2,6 +2,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-feature android:name="android.software.companion_device_setup" android:required="false" />
 
+    <permission
+        android:name="com.sonylight.permission.XM4_KEEP"
+        android:protectionLevel="signature" />
+
+    <queries>
+        <package android:name="com.sonylight.xm4keep" />
+    </queries>
+
+    <uses-permission android:name="com.sonylight.permission.XM4_KEEP" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
@@ -15,29 +24,12 @@
         android:label="Sony Light"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:appCategory="game"
+        android:appCategory="audio"
         android:allowBackup="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
-        <!-- Keep the XM4 LE Audio game context active for both 10 ms and 7.5 ms LC3. -->
-        <service
-            android:name=".Xm4LowLatencyService"
-            android:process=":le_keep"
-            android:exported="false"
-            android:foregroundServiceType="connectedDevice" />
-
         <service android:name=".Xm6LockService" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
-
-        <activity
-            android:name=".Xm4LowLatencyArmActivity"
-            android:process=":le_keep"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:noHistory="true"
-            android:launchMode="singleInstance"
-            android:taskAffinity=""
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- Protected Bluetooth broadcasts also arrive after a case cycle with no UI. -->
         <receiver android:name=".EarbudLinkReceiver" android:exported="true">

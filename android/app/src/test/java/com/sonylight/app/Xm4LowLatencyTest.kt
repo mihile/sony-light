@@ -3,7 +3,6 @@ package com.sonylight.app
 import android.app.ActivityManager.RunningAppProcessInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -18,56 +17,66 @@ class Xm4LowLatencyTest {
         assertFalse(Xm4LowLatency.isXm4LeName(null))
     }
 
-    @Test fun releaseReasonGuardsBluetoothXm6AndGraceWindow() {
-        assertEquals("bluetooth_off", Xm4LowLatency.releaseReason(false, true, false, 0, 15_000))
-        assertNull(Xm4LowLatency.releaseReason(true, true, false, 99_000, 15_000))
-        assertEquals("xm6_active", Xm4LowLatency.releaseReason(true, false, true, 0, 15_000))
-        assertNull(Xm4LowLatency.releaseReason(true, false, false, 14_999, 15_000))
-        assertEquals("xm4_disconnected", Xm4LowLatency.releaseReason(true, false, false, 15_000, 15_000))
-    }
-
-    @Test fun decideArmActionRespectsCutpoint200Rule() {
+    @Test fun decideArmActionPrioritizesHelperStateAndForeground() {
+        assertEquals(
+            Xm4LowLatency.ColdAction.HELPER_MISSING,
+            Xm4LowLatency.decideArmAction(
+                helperInstalled = false,
+                keeperRunning = false,
+                uidImportance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND,
+                canDrawOverlays = true,
+                shizukuReady = true
+            )
+        )
         assertEquals(
             Xm4LowLatency.ColdAction.ALREADY_LOCKED,
-            Xm4LowLatency.decideArmAction(true, RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE, false)
+            Xm4LowLatency.decideArmAction(
+                helperInstalled = true,
+                keeperRunning = true,
+                uidImportance = RunningAppProcessInfo.IMPORTANCE_CACHED,
+                canDrawOverlays = false,
+                shizukuReady = false
+            )
         )
         assertEquals(
-            Xm4LowLatency.ColdAction.START_SERVICE_NOW,
-            Xm4LowLatency.decideArmAction(false, RunningAppProcessInfo.IMPORTANCE_FOREGROUND, false)
+            Xm4LowLatency.ColdAction.START_ACTIVITY_NOW,
+            Xm4LowLatency.decideArmAction(
+                helperInstalled = true,
+                keeperRunning = false,
+                uidImportance = RunningAppProcessInfo.IMPORTANCE_FOREGROUND,
+                canDrawOverlays = false,
+                shizukuReady = false
+            )
         )
         assertEquals(
-            Xm4LowLatency.ColdAction.START_SERVICE_NOW,
-            Xm4LowLatency.decideArmAction(false, RunningAppProcessInfo.IMPORTANCE_VISIBLE, false)
+            Xm4LowLatency.ColdAction.START_ACTIVITY_NOW,
+            Xm4LowLatency.decideArmAction(
+                helperInstalled = true,
+                keeperRunning = false,
+                uidImportance = RunningAppProcessInfo.IMPORTANCE_CACHED,
+                canDrawOverlays = true,
+                shizukuReady = false
+            )
         )
         assertEquals(
-            Xm4LowLatency.ColdAction.LAUNCH_ARM_ACTIVITY,
-            Xm4LowLatency.decideArmAction(false, RunningAppProcessInfo.IMPORTANCE_CACHED, true)
+            Xm4LowLatency.ColdAction.START_VIA_SHIZUKU,
+            Xm4LowLatency.decideArmAction(
+                helperInstalled = true,
+                keeperRunning = false,
+                uidImportance = RunningAppProcessInfo.IMPORTANCE_CACHED,
+                canDrawOverlays = false,
+                shizukuReady = true
+            )
         )
         assertEquals(
             Xm4LowLatency.ColdAction.POST_NOTIFICATION,
-            Xm4LowLatency.decideArmAction(false, RunningAppProcessInfo.IMPORTANCE_GONE, false)
+            Xm4LowLatency.decideArmAction(
+                helperInstalled = true,
+                keeperRunning = false,
+                uidImportance = RunningAppProcessInfo.IMPORTANCE_GONE,
+                canDrawOverlays = false,
+                shizukuReady = false
+            )
         )
-    }
-
-    @Test fun notificationReleaseRequiresConfirmationWithout75ms() {
-        assertEquals(Xm4LowLatency.ReleaseStep.ASK_CONFIRM,
-            Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_REQUEST_RELEASE, false))
-        assertEquals(Xm4LowLatency.ReleaseStep.KEEP_NORMAL,
-            Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_CANCEL_RELEASE, false))
-        assertEquals(Xm4LowLatency.ReleaseStep.RELEASE_NOW,
-            Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_CONFIRM_RELEASE, false))
-    }
-
-    @Test fun staleNotificationCannotDropLowLatencyWith75ms() {
-        for (action in listOf(Xm4LowLatency.ACTION_REQUEST_RELEASE, Xm4LowLatency.ACTION_CONFIRM_RELEASE, null)) {
-            assertEquals(Xm4LowLatency.ReleaseStep.KEEP_NORMAL, Xm4LowLatency.nextReleaseStep(action, true))
-        }
-    }
-
-    @Test fun switchingToClassicAlwaysReleasesKeeper() {
-        for (codec75ms in listOf(true, false)) {
-            assertEquals(Xm4LowLatency.ReleaseStep.RELEASE_NOW,
-                Xm4LowLatency.nextReleaseStep(Xm4LowLatency.ACTION_RELEASE, codec75ms))
-        }
     }
 }

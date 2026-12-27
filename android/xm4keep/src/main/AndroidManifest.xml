@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <permission
+        android:name="com.sonylight.permission.XM4_KEEP"
+        android:protectionLevel="signature" />
+
+    <uses-permission android:name="com.sonylight.permission.XM4_KEEP" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Dedicated CATEGORY_GAME UID so Samsung LeAudioService enables low-latency
+         GAME mode strictly while WF-1000XM4 LE Audio is active, never affecting XM6. -->
+    <application
+        android:label="Sony Light XM4 Helper"
+        android:appCategory="game"
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.Translucent.NoTitleBar">
+
+        <activity
+            android:name=".ArmActivity"
+            android:exported="true"
+            android:permission="com.sonylight.permission.XM4_KEEP"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <service
+            android:name=".KeepService"
+            android:exported="true"
+            android:permission="com.sonylight.permission.XM4_KEEP"
+            android:foregroundServiceType="connectedDevice" />
+
+        <provider
+            android:name=".StatusProvider"
+            android:authorities="com.sonylight.xm4keep.status"
+            android:exported="true"
+            android:permission="com.sonylight.permission.XM4_KEEP" />
+    </application>
+</manifest>
