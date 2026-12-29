@@ -131,6 +131,15 @@ mod jni_bridge {
         });
     }
 
+    pub fn take_le_bridge_dirty() -> bool {
+        with_bridge(|env, cls| {
+            env.call_static_method(cls, "takeLeBridgeDirty", "()Z", &[])
+                .and_then(|v| v.z())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_or(false)
+    }
+
     pub fn list_paired_devices() -> Vec<BluetoothDeviceEntry> {
         let raw = with_bridge(|env, cls| {
             let val = env
@@ -209,15 +218,6 @@ mod jni_bridge {
         }).unwrap_or(false)
     }
 
-    pub fn can_rediscover_xm4(right: &str, left: &str) -> bool {
-        with_bridge(|env, cls| {
-            let r = env.new_string(right).map_err(|e| e.to_string())?;
-            let l = env.new_string(left).map_err(|e| e.to_string())?;
-            env.call_static_method(cls, "canRediscoverXm4", "(Ljava/lang/String;Ljava/lang/String;)Z",
-                &[JValue::Object(&r), JValue::Object(&l)])
-                .and_then(|v| v.z()).map_err(|e| e.to_string())
-        }).unwrap_or(false)
-    }
 
     pub fn remember_xm4_le_macs(r_mac: &str, l_mac: &str) {
         let _ = with_bridge(|env, cls| {
@@ -359,6 +359,35 @@ mod jni_bridge {
             env.call_static_method(cls, "xm6SpeakerRoute", "()Z", &[])
                 .and_then(|v| v.z()).map_err(|e| e.to_string())
         }).unwrap_or(false)
+    }
+
+    pub fn xm6_stream_status() -> String { codec_report("xm6StreamStatus") }
+
+    pub fn is_system_korean() -> bool {
+        with_bridge(|env, cls| {
+            env.call_static_method(cls, "isSystemKorean", "()Z", &[])
+                .and_then(|v| v.z())
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn get_language_pref() -> LanguagePref {
+        let raw = codec_report("getLanguagePref");
+        LanguagePref::decode(&raw)
+    }
+
+    pub fn set_language_pref(pref: LanguagePref) {
+        let _ = with_bridge(|env, cls| {
+            let jpref = env.new_string(pref.encode()).map_err(|e| e.to_string())?;
+            let _ = env.call_static_method(
+                cls,
+                "setLanguagePref",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jpref)],
+            );
+            Ok(())
+        });
     }
 
     pub fn take_open_stream_recovery() -> bool {
@@ -555,7 +584,7 @@ mod jni_bridge {
             if ok {
                 Ok(())
             } else {
-                Err("블루투스 전송 실패".to_string())
+                Err(tr("블루투스 전송 실패", "Bluetooth write failed").to_string())
             }
         })
     }
@@ -578,7 +607,7 @@ mod jni_bridge {
                 .and_then(|v| v.l())
                 .map_err(|e| e.to_string())?;
             if val.is_null() {
-                return Err("블루투스 연결이 종료되었습니다.".to_string());
+                return Err(tr("블루투스 연결이 종료되었습니다.", "Bluetooth connection closed.").to_string());
             }
             let arr: JByteArray = val.into();
             let bytes = env.convert_byte_array(&arr).map_err(|e| e.to_string())?;
@@ -808,7 +837,32 @@ fn apply_monitor_snapshot(raw: &str, state: &mut DeviceState) -> (bool, bool) {
     (alive, changed)
 }
 
+fn xm4_fast_le_ready(session: &MdrSession, fast_le_exit: bool) -> bool {
+    fast_le_exit
+        && session.state.protocol != ProtocolVersion::Unknown
+        && session.state.le_audio == Some(true)
+        && session.state.battery.has_live_pair()
+        && session.state.xm4_le_macs.is_some()
+}
+
+fn xm4_le_confirmed_on_drop(session: &MdrSession, fast_le_exit: bool) -> bool {
+    fast_le_exit
+        && session.state.protocol != ProtocolVersion::Unknown
+        && session.state.le_audio == Some(true)
+        && session.state.battery.has_live_pair()
+}
+
 fn open_bridge_session(classic_mac: &str, label: &str) -> Result<MdrSession, String> {
+    let mut saw_protocol = false;
+    open_bridge_session_inner(classic_mac, label, &mut saw_protocol, false)
+}
+
+fn open_bridge_session_inner(
+    classic_mac: &str,
+    label: &str,
+    saw_protocol: &mut bool,
+    fast_le_exit: bool,
+) -> Result<MdrSession, String> {
     use std::time::Instant;
     let mut session = MdrSession::new();
     session.set_persisted_locked_mac(jni_bridge::get_locked_mac(classic_mac));
@@ -822,34 +876,71 @@ fn open_bridge_session(classic_mac: &str, label: &str) -> Result<MdrSession, Str
 
     let hs_start = Instant::now();
     let mut last_rx = Instant::now();
+    let mut finished_on_drop = false;
     while hs_start.elapsed() < Duration::from_millis(3800) {
         match jni_bridge::read_bytes() {
             Ok(Some(bytes)) => {
                 last_rx = Instant::now();
                 let replies = session.on_bytes_received(&bytes);
+                if session.state.protocol != ProtocolVersion::Unknown {
+                    *saw_protocol = true;
+                }
+                if xm4_fast_le_ready(&session, fast_le_exit) {
+                    log::info!(
+                        "XM4 fast LE check ready in {}ms (skipping remaining Table 1/2 queries)",
+                        hs_start.elapsed().as_millis()
+                    );
+                    break;
+                }
                 for pkt in replies {
                     if let Err(e) = jni_bridge::write_bytes(&pkt) {
+                        if xm4_le_confirmed_on_drop(&session, fast_le_exit) {
+                            log::info!(
+                                "XM4 LE already confirmed before RFCOMM write close ({}ms)",
+                                hs_start.elapsed().as_millis()
+                            );
+                            finished_on_drop = true;
+                            break;
+                        }
                         jni_bridge::disconnect();
                         return Err(e);
                     }
+                }
+                if finished_on_drop {
+                    break;
                 }
             }
             Ok(None) => {
                 for pkt in session.poll_timeout() {
                     if let Err(e) = jni_bridge::write_bytes(&pkt) {
+                        if xm4_le_confirmed_on_drop(&session, fast_le_exit) {
+                            finished_on_drop = true;
+                            break;
+                        }
                         jni_bridge::disconnect();
                         return Err(e);
                     }
                 }
-                if session.state.protocol != ProtocolVersion::Unknown
-                    && session.is_idle()
-                    && last_rx.elapsed() >= Duration::from_millis(160)
+                if finished_on_drop {
+                    break;
+                }
+                if xm4_fast_le_ready(&session, fast_le_exit)
+                    || (session.state.protocol != ProtocolVersion::Unknown
+                        && session.is_idle()
+                        && last_rx.elapsed() >= Duration::from_millis(160))
                 {
                     break;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
+                if xm4_le_confirmed_on_drop(&session, fast_le_exit) {
+                    log::info!(
+                        "XM4 LE already confirmed before RFCOMM read close ({}ms): {e}",
+                        hs_start.elapsed().as_millis()
+                    );
+                    break;
+                }
                 jni_bridge::disconnect();
                 return Err(e);
             }
@@ -858,7 +949,7 @@ fn open_bridge_session(classic_mac: &str, label: &str) -> Result<MdrSession, Str
 
     if session.state.protocol == ProtocolVersion::Unknown || session.link_unresponsive() {
         jni_bridge::disconnect();
-        return Err("이어버드가 제어 요청에 응답하지 않습니다.".into());
+        return Err(tr("이어버드가 제어 요청에 응답하지 않습니다.", "Earbuds did not respond to control request.").into());
     }
     if let Some((r_mac, l_mac)) = &session.state.xm4_le_macs {
         jni_bridge::remember_xm4_le_macs(r_mac, l_mac);
@@ -868,6 +959,31 @@ fn open_bridge_session(classic_mac: &str, label: &str) -> Result<MdrSession, Str
 
 fn should_abort_xm4_classic_retry(fast_fail: bool, quick_drops: u8) -> bool {
     fast_fail && quick_drops >= 2
+}
+
+fn xm4_classic_retry_delay_ms(fast_fail: bool, saw_protocol: bool) -> u64 {
+    // Reconnect quickly when MDR already replied (competing app contention on ch.9).
+    if saw_protocol {
+        650
+    } else if fast_fail {
+        1100
+    } else {
+        1500
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Xm4RetryAction {
+    ReconnectOnly,
+    EnableLeMode,
+}
+
+fn xm4_retry_action(le_audio: Option<bool>) -> Xm4RetryAction {
+    if le_audio == Some(false) {
+        Xm4RetryAction::EnableLeMode
+    } else {
+        Xm4RetryAction::ReconnectOnly
+    }
 }
 
 fn open_xm4_classic_session(mac: &str, require_le_flag: bool) -> Result<MdrSession, String> {
@@ -883,7 +999,8 @@ fn open_xm4_classic_session_inner(
     for attempt in 0..4 {
         let label = jni_bridge::connect_with_exclude(mac, "")?;
         let started = Instant::now();
-        match open_bridge_session(mac, &label) {
+        let mut saw_protocol = false;
+        match open_bridge_session_inner(mac, &label, &mut saw_protocol, require_le_flag && fast_fail) {
             Ok(s) if s.state.battery.has_live_pair() && (!require_le_flag || s.state.le_audio.is_some()) => {
                 return Ok(s);
             }
@@ -894,22 +1011,24 @@ fn open_xm4_classic_session_inner(
                 } else {
                     quick_drops = 0;
                 }
+                let partial_le = other.as_ref().ok().and_then(|s| s.state.le_audio);
                 log::warn!(
-                    "XM4 classic handshake {attempt} ({}ms, quick_drops={quick_drops}): {:?}",
+                    "XM4 classic handshake {attempt} ({}ms, proto={saw_protocol}, le={partial_le:?}, quick_drops={quick_drops}): {:?}",
                     elapsed.as_millis(),
                     other.err()
                 );
                 jni_bridge::disconnect();
                 if should_abort_xm4_classic_retry(fast_fail, quick_drops) {
-                    return Err("이어버드가 제어 채널을 즉시 종료했습니다.".into());
+                    return Err(tr("이어버드가 제어 채널을 즉시 종료했습니다.", "Earbuds immediately closed the control channel.").into());
                 }
                 if attempt < 3 {
-                    thread::sleep(Duration::from_millis(1900));
+                    let delay_ms = xm4_classic_retry_delay_ms(fast_fail, saw_protocol);
+                    thread::sleep(Duration::from_millis(delay_ms));
                 }
             }
         }
     }
-    Err("양쪽 이어버드를 확인하지 못했습니다. 다른 기기의 연결을 잠시 끊고 다시 시도하세요.".into())
+    Err(tr("양쪽 이어버드를 확인하지 못했습니다. 다른 기기 연결을 끊거나 Sound Connect를 닫고 다시 시도하세요.", "Could not verify both earbuds. Disconnect other devices or close Sound Connect and retry.").into())
 }
 
 // A profile connection alone does not change the setting stored on the buds.
@@ -917,8 +1036,9 @@ fn open_xm4_classic_session_inner(
 fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Result<bool, String> {
     use sony_ui::AudioRoute;
     let le = route == AudioRoute::Lc3;
+    let try_direct_le = le && !setup && jni_bridge::xm4_pair_registered();
     // First registration and manual LE pairing both need a Classic control link, not an existing LE bond.
-    let needs_mode = jni_bridge::select_xm4_route(mac, le && !setup, true)?;
+    let needs_mode = jni_bridge::select_xm4_route_inner(mac, le && !setup, true, try_direct_le)?;
     if setup || route == AudioRoute::LePairing {
         // Verified on WF-1000XM4 2.3.1: 94 00 00 -> 4C 00 02 -> 98 00 2F 01 enables
         // LE Audio AND enters LE Audio pairing discovery (AD flag 0x06 + CSIP RSI)
@@ -944,7 +1064,8 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
             return Ok(true);
         }
         let s = ensure_xm4_le_prepped(mac, s, false)?;
-        let result = start_xm4_le_pairing(s);
+        let reason = if route == AudioRoute::LePairing { "explicit_le_pairing" } else { "setup" };
+        let result = start_xm4_le_pairing(s, reason);
         jni_bridge::disconnect();
         // Do NOT reconnect Classic here — reconnecting immediately cancels LE pairing mode.
         result?;
@@ -988,29 +1109,51 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
                 let verified = open_bridge_session(mac, &label);
                 jni_bridge::disconnect();
                 if verified?.state.le_audio != Some(true) {
-                    return Err("LE 오디오가 켜졌는지 확인하지 못했습니다.".into());
+                    return Err(tr("LE 오디오가 켜졌는지 확인하지 못했습니다.", "Could not confirm LE Audio was enabled.").into());
                 }
             }
         }
     }
     // PERI_SET_STATUS only enters Classic discovery. It does not start LE set advertising.
     if setup { return Ok(false); }
-    match jni_bridge::select_xm4_route_inner(mac, le, false, le && needs_mode) {
+    match jni_bridge::select_xm4_route_inner(mac, le, false, le && (needs_mode || try_direct_le)) {
         Err(e) if le && e == "XM4_LE_UNREACHABLE" => {
-            // An enabled LE flag doesn't mean the buds are advertising to this host.
-            // Recheck both links before requesting discovery once. Keep existing bonds.
-            log::info!("XM4 LE group unreachable; checking Classic for discovery retry");
+            // Pulling the buds via Classic already disconnects the other host.
+            // Never send 4C 00 02 (LE pairing mode / Fast Pair discoverable) for
+            // already-bonded handoff recovery.
+            log::info!("XM4 LE group unreachable; checking Classic to release other host");
             if jni_bridge::select_xm4_route(mac, true, true)? {
-                let s = open_xm4_classic_session(mac, true)?;
-                let result = if s.state.le_audio == Some(true) && s.state.xm4_le_macs.as_ref()
-                    .is_some_and(|(r, l)| jni_bridge::can_rediscover_xm4(r, l)) {
-                    start_xm4_le_pairing(s)
-                } else {
-                    // The group may have rejoined while Classic MDR was opening.
-                    Ok(())
-                };
-                jni_bridge::disconnect();
-                result?;
+                let registered = jni_bridge::xm4_pair_registered();
+                match open_xm4_classic_session_inner(mac, true, registered) {
+                    Ok(s) => {
+                        let action = xm4_retry_action(s.state.le_audio);
+                        let mode_changed = match action {
+                            Xm4RetryAction::EnableLeMode => {
+                                log::info!("XM4 LE flag was off during recovery; enabling via mode command");
+                                let res = ensure_xm4_le_prepped(mac, s, true)
+                                    .and_then(|s| set_xm4_mode(s, true));
+                                jni_bridge::disconnect();
+                                res?
+                            }
+                            Xm4RetryAction::ReconnectOnly => {
+                                log::info!(
+                                    "XM4 LE group unreachable; released other host via Classic (le_audio={:?}), retrying bonded LE without pairing mode",
+                                    s.state.le_audio
+                                );
+                                jni_bridge::disconnect();
+                                false
+                            }
+                        };
+                        if mode_changed {
+                            thread::sleep(Duration::from_millis(3300));
+                        }
+                    }
+                    Err(e) if registered => {
+                        log::warn!("XM4 Classic MDR unavailable during LE recovery, retrying bonded LE directly: {e}");
+                        jni_bridge::disconnect();
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             jni_bridge::select_xm4_route(mac, true, false)?;
         }
@@ -1029,7 +1172,7 @@ fn switch_xm4_route(mac: &str, route: sony_ui::AudioRoute, setup: bool) -> Resul
                 }
             }
         }
-        return Err("양쪽의 일반 연결을 확인하지 못했습니다. 다른 기기의 XM4 연결을 잠시 끊어 주세요.".into());
+        return Err(tr("양쪽의 일반 연결을 확인하지 못했습니다. 다른 기기의 XM4 연결을 잠시 끊어 주세요.", "Could not confirm Classic connection on both earbuds. Temporarily disconnect XM4 from other devices.").into());
     }
     Ok(false)
 }
@@ -1096,11 +1239,11 @@ fn set_xm4_mode(mut session: MdrSession, le: bool) -> Result<bool, String> {
         return Ok(false);
     }
     if session.state.le_audio.is_none() || !session.state.le_audio_changeable {
-        return Err("LE 오디오 설정을 확인하지 못했습니다. 양쪽 이어버드를 착용해 주세요.".into());
+        return Err(tr("LE 오디오 설정을 확인하지 못했습니다. 양쪽 이어버드를 착용해 주세요.", "Could not verify LE Audio setting. Please wear both earbuds.").into());
     }
     let packets = session.apply_action(DeviceAction::SetLeAudio(le));
     if session.state.le_audio_pending != Some(le) {
-        return Err("이어버드에서 LE 오디오 변경을 시작할 수 없습니다.".into());
+        return Err(tr("이어버드에서 LE 오디오 변경을 시작할 수 없습니다.", "Cannot start LE Audio mode change on earbuds.").into());
     }
     for packet in packets {
         jni_bridge::write_bytes(&packet)?;
@@ -1127,13 +1270,15 @@ fn set_xm4_mode(mut session: MdrSession, le: bool) -> Result<bool, String> {
             break;
         }
     }
-    Err("이어버드의 LE 오디오 설정 변경을 확인하지 못했습니다.".into())
+    Err(tr("이어버드의 LE 오디오 설정 변경을 확인하지 못했습니다.", "Could not confirm LE Audio setting change on earbuds.").into())
 }
 
-fn start_xm4_le_pairing(mut session: MdrSession) -> Result<(), String> {
+fn start_xm4_le_pairing(mut session: MdrSession, reason: &str) -> Result<(), String> {
+    let started = Instant::now();
+    log::info!("XM4 LE pairing begin reason={reason}");
     let packets = session.apply_action(DeviceAction::StartLeAudioPairing);
     if session.state.le_audio_pending != Some(true) {
-        return Err("이어버드에서 LE 오디오 페어링 모드를 시작할 수 없습니다.".into());
+        return Err(tr("이어버드에서 LE 오디오 페어링 모드를 시작할 수 없습니다.", "Cannot start LE Audio pairing mode on earbuds.").into());
     }
     for packet in packets {
         jni_bridge::write_bytes(&packet)?;
@@ -1148,10 +1293,14 @@ fn start_xm4_le_pairing(mut session: MdrSession) -> Result<(), String> {
                 session.poll_timeout()
             }
             // Expected Classic RFCOMM disconnect ~1s after 4D 00 00.
-            Err(_) => return Ok(()),
+            Err(e) => {
+                log::info!("XM4 LE pairing ended ({}ms, rfcomm_drop={e})", started.elapsed().as_millis());
+                return Ok(());
+            }
         };
         for packet in packets {
             if jni_bridge::write_bytes(&packet).is_err() {
+                log::info!("XM4 LE pairing ended ({}ms, write_closed)", started.elapsed().as_millis());
                 return Ok(());
             }
         }
@@ -1160,6 +1309,7 @@ fn start_xm4_le_pairing(mut session: MdrSession) -> Result<(), String> {
             // calling disconnect() immediately can abort the transition before flag=06 + RSI starts.
             let done_at = *confirmed_at.get_or_insert_with(Instant::now);
             if done_at.elapsed() >= Duration::from_secs(3) {
+                log::info!("XM4 LE pairing ended ({}ms, confirmed_wait_done)", started.elapsed().as_millis());
                 return Ok(());
             }
         }
@@ -1167,7 +1317,7 @@ fn start_xm4_le_pairing(mut session: MdrSession) -> Result<(), String> {
     if confirmed_at.is_some() {
         return Ok(());
     }
-    Err("이어버드가 LE 오디오 페어링 모드로 전환되지 않았습니다.".into())
+    Err(tr("이어버드가 LE 오디오 페어링 모드로 전환되지 않았습니다.", "Earbuds did not enter LE Audio pairing mode.").into())
 }
 
 fn execute_android_le_bridge_burst(
@@ -1275,7 +1425,7 @@ fn run_android_le_audio_bridge_session(
     }
     if !apply_monitor_snapshot(&init_snap, &mut state).0 {
         jni_bridge::close_le_bridge_monitor();
-        evt_tx.disconnect(Some("LE 오디오 연결을 확인하지 못했습니다.".into()));
+        evt_tx.disconnect(Some(tr("LE 오디오 연결을 확인하지 못했습니다.", "Could not confirm LE Audio connection.").into()));
         return;
     }
     state.connected = true;
@@ -1296,18 +1446,31 @@ fn run_android_le_audio_bridge_session(
     // stay in view-only LE Audio mode until the user explicitly switches back.
     let le_only = device_name.eq_ignore_ascii_case("WF-1000XM4");
     evt_tx.publish(&state);
+    let session_started = Instant::now();
     let mut run_burst_now = false;
     let mut last_poll = Instant::now();
     let mut missed_liveness: u8 = 0;
+    let mut was_bg = !jni_bridge::is_app_in_foreground();
+    let mut urgent_check = false;
 
     loop {
         let mut changed = false;
-        let poll_interval = if jni_bridge::is_app_in_foreground() {
-            Duration::from_secs(3)
-        } else {
+        let bg = !jni_bridge::is_app_in_foreground();
+        let dirty = jni_bridge::take_le_bridge_dirty();
+        if (was_bg && !bg) || dirty {
+            urgent_check = true;
+        }
+        was_bg = bg;
+        let poll_interval = if bg {
             Duration::from_secs(60)
+        } else {
+            Duration::from_secs(2)
         };
-        let wait = poll_interval.saturating_sub(last_poll.elapsed());
+        let wait = if urgent_check {
+            Duration::ZERO
+        } else {
+            poll_interval.saturating_sub(last_poll.elapsed()).min(Duration::from_secs(1))
+        };
         let first_cmd = if wait.is_zero() {
             match cmd_rx.try_recv() {
                 Ok(c) => Some(c),
@@ -1378,10 +1541,10 @@ fn run_android_le_audio_bridge_session(
                 }
             }
             state.status_message = if confirmed {
-                "LE 오디오 · 이어버드 설정 확인됨".into()
+                tr("LE 오디오 · 이어버드 설정 확인됨", "LE Audio · Settings confirmed").into()
             } else {
                 state.nc_asm.apply_status = NcApplyStatus::Unconfirmed;
-                "이어버드 설정 변경을 확인하지 못했습니다.".into()
+                tr("이어버드 설정 변경을 확인하지 못했습니다.", "Could not confirm earbud setting change.").into()
             };
             changed = true;
         }
@@ -1396,7 +1559,7 @@ fn run_android_le_audio_bridge_session(
             let intends_exit = batch.iter().any(le_bridge::action_exits_le_audio);
 
             state.le_audio_syncing = true;
-            state.status_message = "설정 적용 중".into();
+            state.status_message = tr("설정 적용 중", "Applying settings").into();
             evt_tx.publish(&state);
 
             jni_bridge::close_le_bridge_monitor();
@@ -1414,7 +1577,7 @@ fn run_android_le_audio_bridge_session(
 
             state.connected = true;
             state.le_audio_bridge = true;
-            state.status_message = "LE 오디오 제어 모드".into();
+            state.status_message = tr("LE 오디오 제어 모드", "LE Audio control mode").into();
             state.le_audio_syncing = false;
             state.le_audio = Some(true);
             state.le_audio_supported = true;
@@ -1425,7 +1588,7 @@ fn run_android_le_audio_bridge_session(
             evt_tx.publish(&state);
 
             if let Err(e) = burst_res {
-                state.status_message = format!("설정 적용 실패 · {e}");
+                state.status_message = if is_ko() { format!("설정 적용 실패 · {e}") } else { format!("Failed to apply · {e}") };
                 pending_batch = batch;
                 pending_batch.retain(|act| !le_bridge::action_is_immediate(act));
                 if le_only && pending_batch.iter().any(|a| matches!(a, DeviceAction::SetNcAsm { .. })) {
@@ -1435,7 +1598,7 @@ fn run_android_le_audio_bridge_session(
                 log::warn!("Android LE Audio Bridge burst failed (restored={restored}): {e}");
                 if !restored && !alive {
                     jni_bridge::close_le_bridge_monitor();
-                    evt_tx.disconnect(Some(format!("LE 오디오 설정 적용 실패: {e}")));
+                    evt_tx.disconnect(Some(if is_ko() { format!("LE 오디오 설정 적용 실패: {e}") } else { format!("Failed to apply LE Audio settings: {e}") }));
                     return;
                 }
             }
@@ -1444,7 +1607,9 @@ fn run_android_le_audio_bridge_session(
             continue;
         }
 
-        if last_poll.elapsed() >= poll_interval {
+        if urgent_check || last_poll.elapsed() >= poll_interval {
+            let immediate = urgent_check;
+            urgent_check = false;
             last_poll = Instant::now();
             let snap = jni_bridge::poll_le_bridge_monitor();
             let (alive, changed) = apply_monitor_snapshot(&snap, &mut state);
@@ -1455,7 +1620,12 @@ fn run_android_le_audio_bridge_session(
                 missed_liveness = 0;
             } else {
                 missed_liveness += 1;
-                if missed_liveness >= 2 {
+                let threshold = if immediate { 1 } else { 2 };
+                if missed_liveness >= threshold {
+                    log::warn!(
+                        "Android LE Bridge lost after {}ms (immediate={immediate})",
+                        session_started.elapsed().as_millis()
+                    );
                     jni_bridge::close_le_bridge_monitor();
                     evt_tx.disconnect(None);
                     return;
@@ -1501,7 +1671,7 @@ impl AndroidBackend {
             last_error = Some(e);
         }
         let (notice_prefs, xm4_pair_ready) = if last_error.is_none() {
-            (jni_bridge::get_notice_prefs(), jni_bridge::xm4_pair_registered())
+            { sony_mdr_core::i18n::set_system_korean(jni_bridge::is_system_korean()); sony_mdr_core::i18n::set_language_pref(jni_bridge::get_language_pref()); (jni_bridge::get_notice_prefs(), jni_bridge::xm4_pair_registered()) }
         } else {
             (sony_ui::NoticePrefs::default(), false)
         };
@@ -1608,6 +1778,7 @@ impl SonyBackend for AndroidBackend {
         });
     }
     fn xm6_speaker_route(&self) -> bool { jni_bridge::xm6_speaker_route() }
+    fn xm6_stream_status(&self) -> String { jni_bridge::xm6_stream_status() }
     fn reconnect_stream_bud(&mut self, mac: String) {
         let tx = self.toast_tx.clone();
         let ctx = self.ctx.clone();
@@ -1637,6 +1808,11 @@ impl SonyBackend for AndroidBackend {
     fn update_notice_prefs(&mut self, prefs: sony_ui::NoticePrefs) {
         self.notice_prefs = prefs;
         jni_bridge::set_notice_prefs(prefs);
+    }
+
+    fn update_language_pref(&mut self, pref: LanguagePref) {
+        sony_mdr_core::i18n::set_language_pref(pref);
+        jni_bridge::set_language_pref(pref);
     }
 
     fn set_egui_ctx(&mut self, ctx: egui::Context) {
@@ -1724,7 +1900,7 @@ impl SonyBackend for AndroidBackend {
                 jni_bridge::find_le_audio_bridge_target(&mac)
             };
             if route == sony_ui::AudioRoute::Lc3 && target.is_none() {
-                evt_tx.disconnect(Some("LE 오디오 연결을 확인하지 못했습니다.".into()));
+                evt_tx.disconnect(Some(tr("LE 오디오 연결을 확인하지 못했습니다.", "Could not confirm LE Audio connection.").into()));
                 return;
             }
             if let Some((classic_mac, buds_spec)) = target {
@@ -2027,7 +2203,7 @@ impl SonyBackend for AndroidBackend {
                                         jni_bridge::connected_mac()
                                     );
                                     link_lost_reason = Some((
-                                        "블루투스 응답이 끊어졌습니다. 다시 연결해 주세요."
+                                        tr("블루투스 응답이 끊어졌습니다. 다시 연결해 주세요.", "Bluetooth connection timed out. Please reconnect.")
                                             .to_string(),
                                         true,
                                     ));
@@ -2058,7 +2234,7 @@ impl SonyBackend for AndroidBackend {
                 }
 
                 let (err_msg, prefer_other_bud) = link_lost_reason
-                    .unwrap_or_else(|| ("블루투스 연결이 종료되었습니다.".to_string(), false));
+                    .unwrap_or_else(|| (tr("블루투스 연결이 종료되었습니다.", "Bluetooth connection closed.").to_string(), false));
                 let failed_mac = jni_bridge::connected_mac();
                 jni_bridge::disconnect();
 
@@ -2071,7 +2247,11 @@ impl SonyBackend for AndroidBackend {
                     return;
                 }
 
-                if recovery_attempts < 2 {
+                let quick_xm4_auto_reject = starting_xm4
+                    && route == sony_ui::AudioRoute::Auto
+                    && session.state.protocol == ProtocolVersion::Unknown
+                    && recovery_attempts >= 1;
+                if !quick_xm4_auto_reject && recovery_attempts < 2 {
                     recovery_attempts += 1;
                     exclude_mac = if (prefer_other_bud || session.is_xm6_ble())
                         && recovery_attempts == 1
@@ -2085,7 +2265,7 @@ impl SonyBackend for AndroidBackend {
                         recovery_attempts,
                         exclude_mac
                     );
-                    session.state.status_message = "이어버드 재연결 중...".to_string();
+                    session.state.status_message = tr("이어버드 재연결 중...", "Reconnecting earbuds...").to_string();
                     evt_tx.publish(&session.state);
                     // Keep the first action that wakes recovery, leaving the rest in order.
                     if deferred_cmd.is_none() {
@@ -2111,7 +2291,7 @@ impl SonyBackend for AndroidBackend {
                 let final_err = if !label.contains("BLE")
                     && session.state.protocol == ProtocolVersion::Unknown
                 {
-                    "이어버드에서 제어 연결을 닫았습니다. 다른 기기(PC 등) 연결을 잠시 끊거나 이어버드를 케이스에 넣었다가 꺼낸 뒤 다시 연결해 주세요."
+                    tr("이어버드가 제어 연결을 닫았습니다. 다른 기기(PC 등) 연결을 끊거나 Sound Connect를 닫고 다시 시도해 주세요.", "Earbuds closed the control connection. Disconnect other devices (e.g. PC) or close Sound Connect and retry.")
                         .to_string()
                 } else {
                     err_msg
@@ -2192,6 +2372,7 @@ impl SonyBackend for AndroidBackend {
             self.state = Arc::default();
             if let Some(msg) = err {
                 self.last_error = Some(msg);
+                self.refresh_devices();
             }
         }
 

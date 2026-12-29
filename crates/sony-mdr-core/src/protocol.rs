@@ -15,10 +15,12 @@ pub enum ProtocolVersion {
     V2,
 }
 
+use crate::i18n::tr;
+
 impl ProtocolVersion {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Unknown => "감지 중...",
+            Self::Unknown => tr("감지 중...", "Detecting..."),
             Self::V1 => "MDR v1",
             Self::V2 => "MDR v2",
         }
@@ -123,9 +125,9 @@ impl AutoAmbientSensitivity {
 
     pub fn label_ko(self) -> &'static str {
         match self {
-            Self::Standard => "표준",
-            Self::High => "높음",
-            Self::Low => "낮음",
+            Self::Standard => tr("표준", "Standard"),
+            Self::High => tr("높음", "High"),
+            Self::Low => tr("낮음", "Low"),
         }
     }
 }
@@ -225,9 +227,9 @@ impl SpeakToChatSensitivity {
 
     pub fn label_ko(self) -> &'static str {
         match self {
-            Self::Auto => "자동",
-            Self::High => "높음",
-            Self::Low => "낮음",
+            Self::Auto => tr("자동", "Auto"),
+            Self::High => tr("높음", "High"),
+            Self::Low => tr("낮음", "Low"),
         }
     }
 }
@@ -262,10 +264,10 @@ impl SpeakToChatTimeout {
 
     pub fn label_ko(self) -> &'static str {
         match self {
-            Self::Fast => "짧음 (5초)",
-            Self::Mid => "표준 (15초)",
-            Self::Slow => "김 (30초)",
-            Self::None => "자동 종료 안 함",
+            Self::Fast => tr("짧음 (5초)", "Short (5s)"),
+            Self::Mid => tr("표준 (15초)", "Standard (15s)"),
+            Self::Slow => tr("김 (30초)", "Long (30s)"),
+            Self::None => tr("자동 종료 안 함", "Do not close automatically"),
         }
     }
 }
@@ -397,13 +399,13 @@ impl AutoPowerOffOption {
 
     pub fn label_ko(self) -> &'static str {
         match self {
-            Self::Disable => "끄기 (자동 종료 안 함)",
-            Self::WhenRemoved => "헤드폰/이어폰 벗으면 자동 종료",
-            Self::Min5 => "5분 후",
-            Self::Min15 => "15분 후",
-            Self::Min30 => "30분 후",
-            Self::Min60 => "1시간 후",
-            Self::Min180 => "3시간 후",
+            Self::Disable => tr("끄기 (자동 종료 안 함)", "Off (Do not turn off)"),
+            Self::WhenRemoved => tr("헤드폰/이어폰 벗으면 자동 종료", "Off when headphones are taken off"),
+            Self::Min5 => tr("5분 후", "After 5 min"),
+            Self::Min15 => tr("15분 후", "After 15 min"),
+            Self::Min30 => tr("30분 후", "After 30 min"),
+            Self::Min60 => tr("1시간 후", "After 1 hour"),
+            Self::Min180 => tr("3시간 후", "After 3 hours"),
         }
     }
 }
@@ -467,17 +469,17 @@ impl TouchPreset {
 
     pub fn label_ko(self) -> &'static str {
         match self {
-            Self::AmbientSoundControl => "주변 사운드 제어",
-            Self::VolumeControl => "볼륨 제어",
-            Self::PlaybackControl => "재생 제어",
-            Self::TrackControl => "트랙 제어",
-            Self::VoiceRecognition => "음성 인식",
-            Self::GoogleAssistant => "Google 어시스턴트",
+            Self::AmbientSoundControl => tr("주변 사운드 제어", "Ambient Sound Control"),
+            Self::VolumeControl => tr("볼륨 제어", "Volume Control"),
+            Self::PlaybackControl => tr("재생 제어", "Playback Control"),
+            Self::TrackControl => tr("트랙 제어", "Track Control"),
+            Self::VoiceRecognition => tr("음성 인식", "Voice Assistant"),
+            Self::GoogleAssistant => tr("Google 어시스턴트", "Google Assistant"),
             Self::AmazonAlexa => "Amazon Alexa",
             Self::QuickAccess => "Quick Access",
-            Self::AmbientAndQuickAccess => "주변 사운드 + Quick Access",
-            Self::NoFunction => "기능 없음 (비활성화)",
-            Self::Raw(_) => "기타 프리셋",
+            Self::AmbientAndQuickAccess => tr("주변 사운드 + Quick Access", "Ambient Sound + Quick Access"),
+            Self::NoFunction => tr("기능 없음 (비활성화)", "Not Assigned"),
+            Self::Raw(_) => tr("기타 프리셋", "Other Preset"),
         }
     }
 
@@ -617,7 +619,7 @@ impl EqualizerState {
 
 pub fn eq_preset_label(id: u8) -> &'static str {
     match id {
-        0x00 => "끄기 (Off)",
+        0x00 => tr("끄기 (Off)", "Off"),
         0x01 => "Rock",
         0x02 => "Pop",
         0x03 => "Jazz",
@@ -644,7 +646,7 @@ pub fn eq_preset_label(id: u8) -> &'static str {
         0xA3 => "Custom 3",
         0xA4 => "Custom 4",
         0xA5 => "Custom 5",
-        _ => "프리셋",
+        _ => tr("프리셋", "Preset"),
     }
 }
 
@@ -713,7 +715,7 @@ impl Default for DeviceState {
     fn default() -> Self {
         Self {
             connected: false,
-            status_message: "연결되지 않음".to_string(),
+            status_message: tr("연결되지 않음", "Not connected").to_string(),
             model_name: String::new(),
             fw_version: String::new(),
             audio_codec: String::new(),

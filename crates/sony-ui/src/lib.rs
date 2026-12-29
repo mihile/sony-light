@@ -19,11 +19,25 @@ use crate::theme::{
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
-const XM4_LE_LIMIT_HEADER: &str = "LE 오디오를 켜면 다음 기능이 제한됩니다.";
-const XM4_LE_LIMIT_ITEMS: [&str; 2] = [
-    "2대 기기 동시 연결(멀티포인트) 사용 불가",
-    "LE 오디오 연결 중에는 노이즈 캔슬링, EQ 등 설정 변경 불가",
-];
+fn xm4_le_limit_header() -> &'static str {
+    tr(
+        "LE 오디오를 켜면 다음 기능이 제한됩니다.",
+        "Enabling LE Audio limits the following features:",
+    )
+}
+
+fn xm4_le_limit_items() -> [&'static str; 2] {
+    [
+        tr(
+            "2대 기기 동시 연결(멀티포인트) 사용 불가",
+            "Multipoint (2 simultaneous devices) is unavailable",
+        ),
+        tr(
+            "LE 오디오 연결 중에는 노이즈 캔슬링, EQ 등 설정 변경 불가",
+            "Noise Cancelling, EQ, and other settings cannot be changed while connected via LE Audio",
+        ),
+    ]
+}
 
 fn list_item_row(
     ui: &mut egui::Ui,
@@ -102,22 +116,34 @@ pub enum WindowCommand {
     Quit,
 }
 
-/// Wake the UI after queuing data.
+/// Wake the UI after queuing data unless repaints are suppressed (e.g. hidden tray window).
 pub struct UiSender<T> {
     tx: std::sync::mpsc::Sender<T>,
     ctx: Option<egui::Context>,
+    suppressed: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl<T> UiSender<T> {
     pub fn channel(ctx: Option<egui::Context>) -> (Self, std::sync::mpsc::Receiver<T>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self { tx, ctx }, rx)
+        (Self { tx, ctx, suppressed: None }, rx)
+    }
+
+    pub fn with_suppressed(mut self, suppressed: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.suppressed = Some(suppressed);
+        self
     }
 
     pub fn send(&self, event: T) -> Result<(), std::sync::mpsc::SendError<T>> {
         self.tx.send(event)?;
-        if let Some(ctx) = &self.ctx {
-            ctx.request_repaint();
+        let hidden = self
+            .suppressed
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+        if !hidden {
+            if let Some(ctx) = &self.ctx {
+                ctx.request_repaint();
+            }
         }
         Ok(())
     }
@@ -143,6 +169,7 @@ pub struct DeviceSender {
     slot: DeviceReceiver,
     last: Option<Arc<DeviceState>>,
     ctx: Option<egui::Context>,
+    suppressed: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl DeviceSender {
@@ -153,9 +180,15 @@ impl DeviceSender {
                 slot: slot.clone(),
                 last: None,
                 ctx,
+                suppressed: None,
             },
             slot,
         )
+    }
+
+    pub fn with_suppressed(mut self, suppressed: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.suppressed = Some(suppressed);
+        self
     }
 
     pub fn publish(&mut self, state: &DeviceState) {
@@ -174,7 +207,11 @@ impl DeviceSender {
 
     fn replace(&self, event: DeviceEvent) {
         let wake = self.slot.0.lock().unwrap().replace(event).is_none();
-        if wake {
+        let hidden = self
+            .suppressed
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+        if wake && !hidden {
             if let Some(ctx) = &self.ctx {
                 ctx.request_repaint();
             }
@@ -270,6 +307,7 @@ pub trait SonyBackend {
     fn associate_stream_recovery(&mut self) {}
     fn reconnect_stream_bud(&mut self, _mac: String) {}
     fn xm6_speaker_route(&self) -> bool { false }
+    fn xm6_stream_status(&self) -> String { String::new() }
     fn take_open_stream_recovery(&mut self) -> bool { false }
     fn xm4_needs_pairing(&self) -> bool { false }
     fn take_xm4_pairing_notice(&mut self) -> bool { false }
@@ -283,10 +321,20 @@ pub trait SonyBackend {
         NoticePrefs::default()
     }
     fn update_notice_prefs(&mut self, _prefs: NoticePrefs) {}
+    fn language_pref(&self) -> LanguagePref {
+        sony_mdr_core::i18n::language_pref()
+    }
+    fn update_language_pref(&mut self, pref: LanguagePref) {
+        sony_mdr_core::i18n::set_language_pref(pref);
+    }
     fn set_in_tray(&mut self, _hidden: bool) {}
     fn is_backgrounded(&self) -> bool {
         false
     }
+    /// Hide the OS window directly after the current frame returns `EventResult::Wait`,
+    /// avoiding `ViewportCommand::Visible(false)` whose implicit `request_repaint()` traps
+    /// `eframe 0.31` in `ControlFlow::Poll` (100% CPU) on a hidden Win32 window.
+    fn hide_window(&self) {}
     fn take_window_command(&mut self) -> Option<WindowCommand> {
         None
     }
@@ -306,18 +354,22 @@ impl PlaybackRequest {
             .iter()
             .find(|d| d.mac == self.target && d.connected)
         else {
-            return Some("전환할 기기의 연결이 끊겼습니다.".into());
+            return Some(tr("전환할 기기의 연결이 끊겼습니다.", "Target device disconnected.").into());
         };
         if dev.is_playback_device {
-            return Some(format!("{} 기기를 재생 대상으로 선택했습니다.", dev.name));
+            return Some(if is_ko() {
+                format!("{} 기기를 재생 대상으로 선택했습니다.", dev.name)
+            } else {
+                format!("Switched playback to {}.", dev.name)
+            });
         }
         // On a retry the first UI frame can still contain the preceding failure.
         if mp.last_switch_error && !self.previous_error {
-            return Some("재생을 전환하지 못했습니다.".into());
+            return Some(tr("재생을 전환하지 못했습니다.", "Failed to switch playback.").into());
         }
         self.previous_error = mp.last_switch_error;
         if elapsed >= Duration::from_secs(6) {
-            return Some("재생 전환을 확인하지 못했습니다.".into());
+            return Some(tr("재생 전환을 확인하지 못했습니다.", "Could not confirm playback switch.").into());
         }
         None
     }
@@ -430,6 +482,7 @@ pub struct SonyLightApp<B: SonyBackend> {
     initialized: bool,
     next_scan: Option<Instant>,
     hide_on_boot_frames: u8,
+    pending_hide_to_tray: bool,
     mobile_top_inset: f32,
     toast: Option<(String, Instant)>,
 }
@@ -464,6 +517,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
             initialized: false,
             next_scan: None,
             hide_on_boot_frames: if start_hidden { 3 } else { 0 },
+            pending_hide_to_tray: false,
             mobile_top_inset,
             toast: None,
         }
@@ -487,13 +541,15 @@ impl<B: SonyBackend> eframe::App for SonyLightApp<B> {
 impl<B: SonyBackend> SonyLightApp<B> {
     pub fn render(&mut self, ctx: &egui::Context) {
         if !self.initialized {
-            theme::setup_fonts_and_style(ctx);
             self.backend.set_egui_ctx(ctx.clone());
-            if !self.backend.is_connecting() {
-                self.backend.refresh_devices();
-                self.next_scan = Some(Instant::now() + Duration::from_secs(4));
+            if !self.backend.is_backgrounded() {
+                theme::setup_fonts_and_style(ctx);
+                if !self.backend.is_connecting() {
+                    self.backend.refresh_devices();
+                    self.next_scan = Some(Instant::now() + Duration::from_secs(4));
+                }
+                self.initialized = true;
             }
-            self.initialized = true;
         }
 
         // Handle commands coming from the Windows system tray
@@ -504,7 +560,11 @@ impl<B: SonyBackend> SonyLightApp<B> {
                     woke_window = true;
                     self.backend.set_in_tray(false);
                     self.hide_on_boot_frames = 0;
+                    self.pending_hide_to_tray = false;
                     self.next_scan = None;
+                    if !self.backend.is_connecting() {
+                        self.backend.refresh_devices();
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -518,12 +578,24 @@ impl<B: SonyBackend> SonyLightApp<B> {
             }
         }
 
-        // eframe shows the window after frame 1 even with with_visible(false);
-        // keep re-hiding across the initial frames when launched via `--tray`.
-        if self.hide_on_boot_frames > 0 {
-            self.hide_on_boot_frames -= 1;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            ctx.request_repaint();
+        // Complete a hide-to-tray drain: egui's send_viewport_cmd(CancelClose) sets
+        // repaint.outstanding = 1, so we wait until `!ctx.has_requested_repaint()`
+        // while the window is still visible. Only on the exact frame where
+        // repaint_delay == Duration::MAX do we hide the Win32 HWND directly via
+        // ShowWindow(SW_HIDE), leaving eframe parked in ControlFlow::Wait (0% CPU).
+        if self.pending_hide_to_tray {
+            if !ctx.has_requested_repaint() {
+                self.pending_hide_to_tray = false;
+                self.backend.hide_window();
+            }
+            return;
+        }
+
+        // Never use ViewportCommand::Visible(false): egui's send_viewport_cmd unconditionally
+        // calls request_repaint(), which traps eframe in ControlFlow::Poll once hidden.
+        if self.hide_on_boot_frames > 0 && !ctx.has_requested_repaint() {
+            self.hide_on_boot_frames = 0;
+            self.backend.hide_window();
         }
 
         // Intercept X button close -> minimize cleanly to system tray when enabled
@@ -536,8 +608,10 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.recording = None;
                 self.confirm_unpair = None;
+                self.next_scan = None;
                 self.backend.set_in_tray(true);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.pending_hide_to_tray = true;
+                return;
             }
         }
 
@@ -555,7 +629,10 @@ impl<B: SonyBackend> SonyLightApp<B> {
             self.xm4_pairing_dont_show = false;
             self.show_xm4_pairing_notice = !self.backend.notice_prefs().hide_xm4_le_pairing;
             if !self.show_xm4_pairing_notice {
-                self.show_toast("LE 오디오가 켜졌습니다. 블루투스 설정에서 오른쪽(R)부터 등록하세요.");
+                self.show_toast(tr(
+                    "LE 오디오가 켜졌습니다. 블루투스 설정에서 오른쪽(R)부터 등록하세요.",
+                    "LE Audio enabled. Pair the Right (R) earbud first in Bluetooth settings.",
+                ));
             }
         }
         let standby = !self.backend.state().connected || self.backend.state().audio_only;
@@ -581,9 +658,9 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 if le_pending.is_none() && !le_failed && le_audio == Some(prev_target)
                     && !self.backend.state().model_name.eq_ignore_ascii_case("WF-1000XM6") {
                     self.show_toast(if prev_target {
-                        "LE 오디오가 켜졌습니다."
+                        tr("LE 오디오가 켜졌습니다.", "LE Audio enabled.")
                     } else {
-                        "LE 오디오가 꺼졌습니다."
+                        tr("LE 오디오가 꺼졌습니다.", "LE Audio disabled.")
                     });
                 }
             }
@@ -656,10 +733,10 @@ impl<B: SonyBackend> SonyLightApp<B> {
             let mp = &self.backend.state().multipoint;
             if mp.route_received && !mp.devices.iter().any(|d| d.mac == *mac) {
                 self.removing = None;
-                new_toast = Some("페어링을 삭제했습니다.".into());
+                new_toast = Some(tr("페어링을 삭제했습니다.", "Pairing removed.").into());
             } else if started.elapsed() >= Duration::from_secs(8) {
                 self.removing = None;
-                new_toast = Some("페어링 삭제를 확인하지 못했습니다.".into());
+                new_toast = Some(tr("페어링 삭제를 확인하지 못했습니다.", "Could not confirm pairing removal.").into());
             } else if !*refreshed && started.elapsed() >= Duration::from_secs(2) {
                 *refreshed = true;
                 pending_actions.push(DeviceAction::RefreshMultipoint);
@@ -685,7 +762,13 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 && !self.backend.state().audio_only && !ctx.wants_keyboard_input() {
                 if let Some((action, message)) = prefs.shortcuts.action(ctx, self.backend.state()) {
                     if le_audio_locked {
-                        new_toast = Some("LE 오디오 상태에서는 설정을 변경할 수 없습니다.".into());
+                        new_toast = Some(
+                            tr(
+                                "LE 오디오 상태에서는 설정을 변경할 수 없습니다.",
+                                "Settings cannot be changed while connected via LE Audio.",
+                            )
+                            .into(),
+                        );
                     } else {
                         pending_actions.push(action);
                         new_toast = Some(message.to_owned());
@@ -707,6 +790,8 @@ impl<B: SonyBackend> SonyLightApp<B> {
         let mut request_xm4_le_switch = false;
         let mut reset_notices = false;
         let current_notice_prefs = self.backend.notice_prefs();
+        let current_language_pref = self.backend.language_pref();
+        let mut updated_language_pref: Option<LanguagePref> = None;
 
         egui::CentralPanel::default()
             .frame(
@@ -733,7 +818,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                         ui.add_space(4.0);
                     }
 
-                    let controls_w = 136.0;
+                    let controls_w = if is_ko() { 136.0 } else { 148.0 };
                     let title_w = (ui.available_width() - controls_w).max(80.0);
                     let compact = title_w < 210.0;
                     let codec = HeaderCodec::from_state(self.backend.state());
@@ -777,9 +862,9 @@ impl<B: SonyBackend> SonyLightApp<B> {
 
                         if self.backend.state().connected {
                             let control = if self.backend.state().audio_only {
-                                "제어 대기"
+                                tr("제어 대기", "Standby")
                             } else {
-                                "제어 중"
+                                tr("제어 중", "Controlling")
                             };
                             let subtitle = if !self.backend.state().fw_version.is_empty() {
                                 format!("{} · v{}", control, self.backend.state().fw_version)
@@ -799,8 +884,8 @@ impl<B: SonyBackend> SonyLightApp<B> {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let settings = centered_button(
                             ui,
-                            "설정",
-                            Vec2::new(52.0, 28.0),
+                            tr("설정", "Settings"),
+                            Vec2::new(if is_ko() { 52.0 } else { 64.0 }, 28.0),
                             self.show_app_settings,
                             SONY_BLUE,
                             SURFACE_CONTROL,
@@ -816,8 +901,8 @@ impl<B: SonyBackend> SonyLightApp<B> {
                         if self.backend.state().connected && !self.backend.state().audio_only {
                             if centered_button(
                                 ui,
-                                "제어 해제",
-                                Vec2::new(68.0, 28.0),
+                                tr("제어 해제", "Release"),
+                                Vec2::new(if is_ko() { 68.0 } else { 72.0 }, 28.0),
                                 false,
                                 SONY_BLUE,
                                 SURFACE_CONTROL,
@@ -831,11 +916,11 @@ impl<B: SonyBackend> SonyLightApp<B> {
                         } else if centered_button(
                             ui,
                             if self.backend.is_refreshing() {
-                                "검색 중"
+                                tr("검색 중", "Scanning")
                             } else {
-                                "새로고침"
+                                tr("새로고침", "Refresh")
                             },
-                            Vec2::new(68.0, 28.0),
+                            Vec2::new(if is_ko() { 68.0 } else { 72.0 }, 28.0),
                             false,
                             SONY_BLUE,
                             SURFACE_CONTROL,
@@ -878,7 +963,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
                                     ui.label(
-                                        RichText::new("LE 오디오 끄는 중…")
+                                        RichText::new(tr("LE 오디오 끄는 중…", "Disabling LE Audio…"))
                                             .size(12.0)
                                             .color(SONY_BLUE),
                                     );
@@ -931,6 +1016,27 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                         );
                                     }
                                     ActiveTab::Connect => {
+                                        let speaker = self.backend.xm6_speaker_route();
+                                        if normalize_sony_name(&st.model_name).eq_ignore_ascii_case("WF-1000XM6")
+                                            && !speaker
+                                        {
+                                            let status = self.backend.xm6_stream_status();
+                                            if !status.is_empty() {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} · {status}",
+                                                            tr("휴대폰", "Phone")
+                                                        ))
+                                                        .size(12.5),
+                                                    );
+                                                    if ui.link(tr("연결 복구", "Recovery")).clicked() {
+                                                        self.show_stream_recovery = true;
+                                                    }
+                                                });
+                                                ui.add_space(8.0);
+                                            }
+                                        }
                                         panels::draw_connect_tab(
                                             ui,
                                             self.playback_request
@@ -944,7 +1050,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                             &mut requested_route,
                                             shizuku_state,
                                             &mut next_xm4_75ms_codec,
-                                            self.backend.xm6_speaker_route(),
+                                            speaker,
                                             &mut open_xm6_settings,
                                             &mut pending_actions,
                                             &mut new_toast,
@@ -1010,7 +1116,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                 .auto_shrink([false, true])
                                 .max_height(height)
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("앱 설정").size(15.0).strong());
+                                    ui.label(RichText::new(tr("앱 설정", "App Settings")).size(15.0).strong());
                                     ui.add_space(10.0);
                                     if let Some(prefs) = self.backend.desktop_prefs() {
                                         let mut next = updated_prefs.unwrap_or(prefs);
@@ -1024,6 +1130,14 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                         ui.add_space(10.0);
                                     }
                                     panels::draw_notice_reset_row(ui, current_notice_prefs, &mut reset_notices);
+                                    ui.add_space(10.0);
+                                    hairline(ui);
+                                    ui.add_space(10.0);
+                                    panels::draw_language_row(
+                                        ui,
+                                        updated_language_pref.unwrap_or(current_language_pref),
+                                        &mut updated_language_pref,
+                                    );
                                     if shizuku_state.supported {
                                         ui.add_space(10.0);
                                         hairline(ui);
@@ -1045,15 +1159,18 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                         ui.horizontal(|ui| {
                                             ui.vertical(|ui| {
                                                 ui.set_max_width((ui.available_width() - 72.0).max(90.0));
-                                                ui.label(RichText::new("연결 오류 복구").size(15.0).strong());
+                                                ui.label(RichText::new(tr("연결 오류 복구", "Connection Recovery")).size(15.0).strong());
                                                 ui.label(
-                                                    RichText::new("한쪽 소리 끊김을 감지해 재연결합니다.")
+                                                    RichText::new(tr(
+                                                        "한쪽 소리 끊김을 감지해 재연결합니다.",
+                                                        "Detects one-sided audio drops and reconnects.",
+                                                    ))
                                                         .size(11.5)
                                                         .color(TEXT_MUTED),
                                                 );
                                             });
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if action_button(ui, "설정", false) {
+                                                if action_button(ui, tr("설정", "Open"), false) {
                                                     self.show_app_settings = false;
                                                     self.show_stream_recovery = true;
                                                     self.confirm_reconnect_bud = None;
@@ -1085,9 +1202,9 @@ impl<B: SonyBackend> SonyLightApp<B> {
         if let Some(en) = next_xm4_75ms_codec {
             self.backend.set_xm4_75ms_codec(en);
             new_toast = Some(if en {
-                "7.5ms 왜곡 방지 코덱 적용 중…".into()
+                tr("7.5ms 왜곡 방지 코덱 적용 중…", "Applying 7.5ms anti-distortion codec…").into()
             } else {
-                "기본 코덱(10ms)으로 복원 중…".into()
+                tr("기본 코덱(10ms)으로 복원 중…", "Restoring default codec (10ms)…").into()
             });
         }
         if self.show_stream_recovery {
@@ -1114,36 +1231,56 @@ impl<B: SonyBackend> SonyLightApp<B> {
                         })
                         .inner_margin(egui::Margin::symmetric(16, 14))
                         .show(ui, |ui| {
-                            ui.label(RichText::new("연결 오류 복구").size(15.5).strong());
+                            ui.label(RichText::new(tr("연결 오류 복구", "Connection Recovery")).size(15.5).strong());
                             ui.add_space(4.0);
                             let summary = if !rec.has_diagnostics {
-                                "진단 권한이 없어 기본 복구만 동작합니다."
+                                tr(
+                                    "진단 권한이 없어 기본 복구만 동작합니다.",
+                                    "Diagnostics permission missing; only basic recovery is active.",
+                                )
                             } else if !rec.supported {
-                                "수동 재연결은 Android 17 이상에서 지원합니다."
+                                tr(
+                                    "수동 재연결은 Android 17 이상에서 지원합니다.",
+                                    "Manual reconnection requires Android 17 or higher.",
+                                )
                             } else if !rec.pair_ready {
-                                "양쪽 이어버드를 연결하고 재생하면 상태를 표시합니다."
+                                tr(
+                                    "양쪽 이어버드를 연결하고 재생하면 상태를 표시합니다.",
+                                    "Connect both earbuds and start playback to inspect status.",
+                                )
                             } else if !rec.status.is_empty() {
                                 rec.status.as_str()
                             } else {
-                                "정상"
+                                tr("휴대폰 연결 확인 대기 중", "Waiting to verify phone connection")
                             };
                             ui.label(RichText::new(summary).size(12.0).color(TEXT_MUTED));
                             if let Some((side, mac)) = self.confirm_reconnect_bud.clone() {
                                 ui.add_space(12.0);
                                 hairline(ui);
                                 ui.add_space(10.0);
+                                let question = if mac.starts_with("pair|") {
+                                    tr(
+                                        "휴대폰에서 XM6 양쪽을 끊고 다시 연결할까요? 재생을 먼저 멈춰 주세요. 휴대폰 스피커로 소리가 나올 수 있습니다.",
+                                        "Disconnect and reconnect both XM6 earbuds on this phone? Pause playback first — audio may play through the phone speaker.",
+                                    )
+                                    .to_string()
+                                } else if is_ko() {
+                                    format!("{side} 이어버드를 재연결할까요? 양쪽 연결과 재생이 잠시 끊길 수 있습니다.")
+                                } else {
+                                    format!("Reconnect the {side} earbud? Both earbuds and playback may pause briefly.")
+                                };
                                 ui.label(
-                                    RichText::new(format!("{side} 이어버드를 재연결할까요? 재생이 잠시 끊깁니다."))
+                                    RichText::new(question)
                                         .size(12.5)
                                         .color(TEXT_PRIMARY),
                                 );
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
-                                    if action_button(ui, "취소", false) {
+                                    if action_button(ui, tr("취소", "Cancel"), false) {
                                         self.confirm_reconnect_bud = None;
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if action_button(ui, "재연결", true) {
+                                        if action_button(ui, tr("재연결", "Reconnect"), true) {
                                             do_reconnect = Some(mac);
                                             self.confirm_reconnect_bud = None;
                                         }
@@ -1157,7 +1294,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                     ui.add_space(10.0);
                                     let mut auto_on = rec.auto_enabled;
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new("자동 복구").size(14.0).strong());
+                                        ui.label(RichText::new(tr("자동 복구", "Auto Recovery")).size(14.0).strong());
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             if theme::toggle_switch(ui, &mut auto_on).changed() {
                                                 toggle_auto = Some(auto_on);
@@ -1168,7 +1305,11 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                         ui.add_space(8.0);
                                         if action_button(
                                             ui,
-                                            &format!("기기 연동 승인 ({assoc_count}/2)"),
+                                            &if is_ko() {
+                                                format!("기기 연동 승인 ({assoc_count}/2)")
+                                            } else {
+                                                format!("Approve Device Association ({assoc_count}/2)")
+                                            },
                                             true,
                                         ) {
                                             do_assoc = true;
@@ -1176,22 +1317,34 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                     } else {
                                         ui.add_space(8.0);
                                         ui.columns(2, |cols| {
-                                            if action_button(&mut cols[0], "왼쪽 재연결", false) {
-                                                self.confirm_reconnect_bud = Some(("왼쪽".into(), rec.left_mac.clone()));
+                                            if action_button(&mut cols[0], tr("왼쪽 재연결", "Reconnect Left"), false) {
+                                                self.confirm_reconnect_bud = Some((tr("왼쪽", "Left").into(), rec.left_mac.clone()));
                                             }
-                                            if action_button(&mut cols[1], "오른쪽 재연결", false) {
-                                                self.confirm_reconnect_bud = Some(("오른쪽".into(), rec.right_mac.clone()));
+                                            if action_button(&mut cols[1], tr("오른쪽 재연결", "Reconnect Right"), false) {
+                                                self.confirm_reconnect_bud = Some((tr("오른쪽", "Right").into(), rec.right_mac.clone()));
                                             }
                                         });
+                                        ui.add_space(8.0);
+                                        if action_button(
+                                            ui,
+                                            tr("한쪽만 들릴 때 양쪽 재연결", "Reconnect Both (One-Sided Sound)"),
+                                            false,
+                                        ) {
+                                            // Bind consent to this exact pair, including left/right order.
+                                            self.confirm_reconnect_bud = Some((
+                                                tr("양쪽", "Both").into(),
+                                                format!("pair|{}|{}", rec.left_mac, rec.right_mac),
+                                            ));
+                                        }
                                     }
                                 }
                                 ui.add_space(12.0);
                                 ui.horizontal(|ui| {
-                                    if action_button(ui, "블루투스 설정", false) {
+                                    if action_button(ui, tr("블루투스 설정", "Bluetooth Settings"), false) {
                                         open_bt = true;
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if action_button(ui, "닫기", false) {
+                                        if action_button(ui, tr("닫기", "Close"), false) {
                                             close = true;
                                         }
                                     });
@@ -1201,15 +1354,19 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 });
             if let Some(en) = toggle_auto {
                 self.backend.set_stream_recovery_auto(en);
-                new_toast = Some(if en { "자동 복구 켜짐".into() } else { "자동 복구 꺼짐".into() });
+                new_toast = Some(if en {
+                    tr("자동 복구 켜짐", "Auto recovery enabled").into()
+                } else {
+                    tr("자동 복구 꺼짐", "Auto recovery disabled").into()
+                });
             }
             if do_assoc {
                 self.backend.associate_stream_recovery();
-                new_toast = Some("안드로이드 연동 승인 창을 엽니다.".into());
+                new_toast = Some(tr("안드로이드 연동 승인 창을 엽니다.", "Opening Android device association prompt.").into());
             }
             if let Some(mac) = do_reconnect {
                 self.backend.reconnect_stream_bud(mac);
-                new_toast = Some("이어버드 재연결 요청됨".into());
+                new_toast = Some(tr("이어버드 재연결 요청됨", "Earbud reconnection requested").into());
             }
             if open_bt {
                 self.backend.open_bluetooth_settings();
@@ -1240,7 +1397,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 } else {
                     pending_actions.push(DeviceAction::SetLeAudio(true));
                 }
-                new_toast = Some("LE 오디오를 켭니다.".to_string());
+                new_toast = Some(tr("LE 오디오를 켭니다.", "Enabling LE Audio.").to_string());
             } else {
                 self.xm4_le_switch_dont_show = false;
                 self.confirm_xm4_le_switch = true;
@@ -1250,7 +1407,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
         let mut updated_notice_prefs: Option<NoticePrefs> = None;
         if reset_notices {
             updated_notice_prefs = Some(NoticePrefs::default());
-            new_toast = Some("숨긴 안내 팝업을 초기화했습니다.".to_string());
+            new_toast = Some(tr("숨긴 안내 팝업을 초기화했습니다.", "Hidden notices have been reset.").to_string());
         }
 
         if self.confirm_xm4_le_switch {
@@ -1267,14 +1424,20 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 )
                 .show(ctx, |ui| {
                     ui.set_width(modal_w);
-                    ui.label(RichText::new("LE 오디오를 켤까요?").size(15.5).strong());
+                    ui.label(RichText::new(tr("LE 오디오를 켤까요?", "Enable LE Audio?")).size(15.5).strong());
                     ui.add_space(10.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(if self.xm4_first_setup {
-                                "연결이 잠시 끊긴 뒤 오른쪽·왼쪽 등록 확인 창이 순서대로 뜹니다. 모두 ‘등록’을 눌러 주세요."
+                                tr(
+                                    "연결이 잠시 끊긴 뒤 오른쪽·왼쪽 등록 확인 창이 순서대로 뜹니다. 모두 ‘등록’을 눌러 주세요.",
+                                    "The connection will drop briefly, then Right and Left pairing prompts will appear in order. Accept both.",
+                                )
                             } else {
-                                "설정이 바뀌는 동안 연결이 잠시 끊길 수 있습니다."
+                                tr(
+                                    "설정이 바뀌는 동안 연결이 잠시 끊길 수 있습니다.",
+                                    "The connection may drop briefly while switching.",
+                                )
                             })
                             .size(12.5)
                             .color(TEXT_SECONDARY),
@@ -1284,26 +1447,26 @@ impl<B: SonyBackend> SonyLightApp<B> {
                     ui.add_space(10.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(XM4_LE_LIMIT_HEADER)
+                            RichText::new(xm4_le_limit_header())
                                 .size(12.5)
                                 .color(TEXT_SECONDARY),
                         )
                         .wrap(),
                     );
                     ui.add_space(6.0);
-                    for (idx, item) in XM4_LE_LIMIT_ITEMS.into_iter().enumerate() {
+                    for (idx, item) in xm4_le_limit_items().into_iter().enumerate() {
                         if idx > 0 {
                             ui.add_space(4.0);
                         }
                         list_item_row(ui, "•", 10.0, item, 12.5, TEXT_SECONDARY);
                     }
                     ui.add_space(14.0);
-                    sony_checkbox(ui, &mut self.xm4_le_switch_dont_show, "다시 보지 않기");
+                    sony_checkbox(ui, &mut self.xm4_le_switch_dont_show, tr("다시 보지 않기", "Don't show again"));
                     ui.add_space(14.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         proceed = centered_button(
                             ui,
-                            "켜기",
+                            tr("켜기", "Enable"),
                             Vec2::new(76.0, 32.0),
                             true,
                             SONY_BLUE,
@@ -1312,7 +1475,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                             13.0,
                         )
                         .clicked();
-                        cancel = action_button(ui, "취소", false);
+                        cancel = action_button(ui, tr("취소", "Cancel"), false);
                     });
                 });
             if proceed {
@@ -1326,7 +1489,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 } else {
                     pending_actions.push(DeviceAction::SetLeAudio(true));
                 }
-                new_toast = Some("LE 오디오를 켭니다.".to_string());
+                new_toast = Some(tr("LE 오디오를 켭니다.", "Enabling LE Audio.").to_string());
             }
             if proceed || cancel || modal.should_close() {
                 if !proceed { self.xm4_first_setup = false; }
@@ -1347,11 +1510,14 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 )
                 .show(ctx, |ui| {
                     ui.set_width(modal_w);
-                    ui.label(RichText::new("LE 오디오 페어링 모드 켜짐").size(15.5).strong());
+                    ui.label(RichText::new(tr("LE 오디오 페어링 모드 켜짐", "LE Audio Pairing Mode On")).size(15.5).strong());
                     ui.add_space(10.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new("이어버드를 자동으로 LE 오디오 페어링 모드로 전환했습니다.")
+                            RichText::new(tr(
+                                "이어버드를 자동으로 LE 오디오 페어링 모드로 전환했습니다.",
+                                "Earbuds were automatically placed into LE Audio pairing mode.",
+                            ))
                                 .size(12.5)
                                 .color(TEXT_PRIMARY),
                         )
@@ -1359,9 +1525,27 @@ impl<B: SonyBackend> SonyLightApp<B> {
                     );
                     ui.add_space(8.0);
                     for (idx, (num, step)) in [
-                        ("1.", "블루투스 설정에서 ‘WF-1000XM4(LE Audio)_R’을 먼저 등록하세요."),
-                        ("2.", "왼쪽이 자동으로 등록되지 않으면 ‘_L’도 등록하세요."),
-                        ("3.", "Sony Light로 돌아와 ‘제어하기’를 누른 뒤 연결 탭에서 LE 오디오를 켜세요."),
+                        (
+                            "1.",
+                            tr(
+                                "블루투스 설정에서 ‘WF-1000XM4(LE Audio)_R’을 먼저 등록하세요.",
+                                "Pair 'WF-1000XM4(LE Audio)_R' first in Bluetooth settings.",
+                            ),
+                        ),
+                        (
+                            "2.",
+                            tr(
+                                "왼쪽이 자동으로 등록되지 않으면 ‘_L’도 등록하세요.",
+                                "If Left does not pair automatically, pair '_L' as well.",
+                            ),
+                        ),
+                        (
+                            "3.",
+                            tr(
+                                "Sony Light로 돌아와 ‘제어하기’를 누른 뒤 연결 탭에서 LE 오디오를 켜세요.",
+                                "Return to Sony Light, tap Control, then enable LE Audio in the Connect tab.",
+                            ),
+                        ),
                     ]
                     .into_iter()
                     .enumerate()
@@ -1375,9 +1559,15 @@ impl<B: SonyBackend> SonyLightApp<B> {
                     ui.add(
                         egui::Label::new(
                             RichText::new(if cfg!(target_os = "android") {
-                                "한쪽만 등록되고 다른 쪽이 계속 실패하면 휴대폰 블루투스를 껐다 켠 뒤 다시 시도하세요. 목록에 안 보이면 양쪽 터치 센서를 약 5초간 누르세요."
+                                tr(
+                                    "한쪽만 등록되고 다른 쪽이 계속 실패하면 휴대폰 블루투스를 껐다 켠 뒤 다시 시도하세요. 목록에 안 보이면 양쪽 터치 센서를 약 5초간 누르세요.",
+                                    "If only one side pairs and the other keeps failing, toggle phone Bluetooth off/on and retry. If not listed, hold both touch sensors for 5 seconds.",
+                                )
                             } else {
-                                "한쪽만 등록되고 다른 쪽이 계속 실패하면 Windows 블루투스를 껐다 켠 뒤 다시 시도하세요. 목록에 안 보이면 양쪽 터치 센서를 약 5초간 누르세요."
+                                tr(
+                                    "한쪽만 등록되고 다른 쪽이 계속 실패하면 Windows 블루투스를 껐다 켠 뒤 다시 시도하세요. 목록에 안 보이면 양쪽 터치 센서를 약 5초간 누르세요.",
+                                    "If only one side pairs and the other keeps failing, toggle Windows Bluetooth off/on and retry. If not listed, hold both touch sensors for 5 seconds.",
+                                )
                             })
                             .size(11.5)
                             .color(TEXT_MUTED),
@@ -1385,13 +1575,13 @@ impl<B: SonyBackend> SonyLightApp<B> {
                         .wrap(),
                     );
                     ui.add_space(16.0);
-                    sony_checkbox(ui, &mut self.xm4_pairing_dont_show, "다시 보지 않기");
+                    sony_checkbox(ui, &mut self.xm4_pairing_dont_show, tr("다시 보지 않기", "Don't show again"));
                     ui.add_space(12.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         open_settings = centered_button(
                             ui,
-                            "블루투스 설정",
-                            Vec2::new(112.0, 32.0),
+                            tr("블루투스 설정", "Bluetooth Settings"),
+                            Vec2::new(if is_ko() { 112.0 } else { 132.0 }, 32.0),
                             true,
                             SONY_BLUE,
                             SURFACE_CONTROL,
@@ -1399,7 +1589,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
                             13.0,
                         )
                         .clicked();
-                        dismiss = action_button(ui, "닫기", false);
+                        dismiss = action_button(ui, tr("닫기", "Close"), false);
                     });
                 });
             if open_settings || dismiss || modal.should_close() {
@@ -1422,15 +1612,15 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 let mut delete = false;
                 let modal = egui::Modal::new(egui::Id::new("confirm_unpair")).show(ctx, |ui| {
                     ui.set_width(260.0);
-                    ui.label(RichText::new("이어폰에서 페어링을 삭제할까요?").size(15.0).strong());
+                    ui.label(RichText::new(tr("이어폰에서 페어링을 삭제할까요?", "Remove pairing from headset?")).size(15.0).strong());
                     ui.add_space(10.0);
                     ui.label(RichText::new(&device.name).size(14.0));
                     ui.label(RichText::new(&device.mac).size(12.0).color(TEXT_MUTED));
                     ui.add_space(14.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        delete = centered_button(ui, "삭제", Vec2::new(80.0, 32.0), true,
+                        delete = centered_button(ui, tr("삭제", "Remove"), Vec2::new(80.0, 32.0), true,
                             SONY_LOW_RED, SURFACE_CONTROL, 7.0, 13.0).clicked();
-                        cancel = action_button(ui, "취소", false);
+                        cancel = action_button(ui, tr("취소", "Cancel"), false);
                     });
                 });
                 if delete {
@@ -1510,6 +1700,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
 
         if updated_prefs.is_some()
             || updated_notice_prefs.is_some()
+            || updated_language_pref.is_some()
             || new_toast.is_some()
             || req_disconnect
             || req_refresh
@@ -1524,6 +1715,10 @@ impl<B: SonyBackend> SonyLightApp<B> {
         if let Some(prefs) = updated_notice_prefs {
             self.backend.update_notice_prefs(prefs);
         }
+        if let Some(lang_pref) = updated_language_pref {
+            sony_mdr_core::i18n::set_language_pref(lang_pref);
+            self.backend.update_language_pref(lang_pref);
+        }
 
         if let Some(m) = new_toast {
             self.show_toast(m);
@@ -1532,7 +1727,7 @@ impl<B: SonyBackend> SonyLightApp<B> {
             self.confirm_power_off = false;
             self.backend.disconnect();
             self.backend.refresh_devices();
-            self.show_toast("제어를 해제했습니다.");
+            self.show_toast(tr("제어를 해제했습니다.", "Released headset control."));
         }
         if req_refresh {
             self.backend.refresh_devices();
@@ -1543,12 +1738,12 @@ impl<B: SonyBackend> SonyLightApp<B> {
                 normalize_sony_name(&d.name).eq_ignore_ascii_case(&model)
             }).cloned() {
                 if route == AudioRoute::LePairing {
-                    self.show_toast("LE 오디오 페어링 모드로 전환합니다.");
+                    self.show_toast(tr("LE 오디오 페어링 모드로 전환합니다.", "Entering LE Audio pairing mode."));
                 }
                 req_connect = Some((dev, route));
             } else {
                 self.backend.refresh_devices();
-                self.show_toast("기기 목록을 새로고침한 뒤 다시 시도해 주세요.");
+                self.show_toast(tr("기기 목록을 새로고침한 뒤 다시 시도해 주세요.", "Please refresh the device list and try again."));
             }
         }
         if let Some((dev, route)) = req_connect {
@@ -1582,12 +1777,12 @@ impl<B: SonyBackend> SonyLightApp<B> {
     ) {
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("페어링된 기기").size(15.0).strong());
+                ui.label(RichText::new(tr("페어링된 기기", "Paired Devices")).size(15.0).strong());
                 if self.backend.is_connecting() || self.backend.is_refreshing() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spinner();
                         if self.backend.is_connecting() {
-                            ui.label(RichText::new("연결 중...").size(11.5).color(SONY_BLUE));
+                            ui.label(RichText::new(tr("연결 중...", "Connecting...")).size(11.5).color(SONY_BLUE));
                         }
                     });
                 }
@@ -1598,9 +1793,9 @@ impl<B: SonyBackend> SonyLightApp<B> {
             if devices.is_empty() {
                 ui.label(
                     RichText::new(if self.backend.is_refreshing() {
-                        "기기 목록을 불러오는 중..."
+                        tr("기기 목록을 불러오는 중...", "Loading devices...")
                     } else {
-                        "페어링된 기기 없음"
+                        tr("페어링된 기기 없음", "No paired devices")
                     })
                     .size(12.5)
                     .color(TEXT_MUTED),
@@ -1651,11 +1846,11 @@ impl<B: SonyBackend> SonyLightApp<B> {
                             let connection = if self.backend.state().audio_only
                                 && dev.name.eq_ignore_ascii_case(&self.backend.state().model_name)
                             {
-                                "오디오 연결됨"
+                                tr("오디오 연결됨", "Audio connected")
                             } else if standby {
-                                "블루투스 연결됨"
+                                tr("블루투스 연결됨", "Bluetooth connected")
                             } else {
-                                "블루투스 연결 안 됨"
+                                tr("블루투스 연결 안 됨", "Bluetooth disconnected")
                             };
                             ui.label(RichText::new(connection).size(11.0).color(TEXT_MUTED));
                             if xm4 && !self.backend.is_connecting() {
@@ -1663,11 +1858,21 @@ impl<B: SonyBackend> SonyLightApp<B> {
                                     ui.label(RichText::new(issue).size(11.0).color(egui::Color32::from_rgb(224, 169, 86)));
                                 }
                             }
-                            ui.label(RichText::new("제어 대기").size(11.0).color(SONY_BLUE));
-                            ui.label(RichText::new(&dev.mac).size(11.0).color(TEXT_MUTED));
+                            let dup_name = devices.iter().filter(|d| d.name == dev.name).count() > 1;
+                            ui.label(RichText::new(tr("제어 대기", "Standby")).size(11.0).color(SONY_BLUE))
+                                .on_hover_text(&dev.mac);
+                            if dup_name {
+                                ui.label(RichText::new(&dev.mac).size(11.0).color(TEXT_MUTED));
+                            }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if standby { "제어하기" } else if xm4 { "일반 연결" } else { "연결" };
+                            let label = if standby {
+                                tr("제어하기", "Control")
+                            } else if xm4 {
+                                tr("일반 연결", "Classic")
+                            } else {
+                                tr("연결", "Connect")
+                            };
                             if !self.backend.is_connecting() {
                                 if action_button(ui, label, true) {
                                     let route = if xm4 && !standby { AudioRoute::Classic } else { AudioRoute::Auto };
@@ -2450,10 +2655,10 @@ mod motion_tests {
             0.0,
             true,
         );
-        // Drain the 3 boot hide frames; once hidden, frame 4+ must not request any repaint
-        // even while is_connecting() and is_refreshing() are true.
+        // Drain egui's initial context pass (outstanding=1 on frame 0); once settled,
+        // hidden tray must never schedule another repaint or send Visible(false).
         let mut last_delay = Duration::ZERO;
-        for frame in 0..6 {
+        for frame in 0..4 {
             let out = ctx.run(
                 egui::RawInput {
                     time: Some(frame as f64 / 60.0),
@@ -2461,6 +2666,8 @@ mod motion_tests {
                 },
                 |ctx| app.render(ctx),
             );
+            let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(!cmds.contains(&egui::ViewportCommand::Visible(false)));
             last_delay = out
                 .viewport_output
                 .values()
@@ -2469,6 +2676,72 @@ mod motion_tests {
                 .unwrap_or(Duration::MAX);
         }
         assert_eq!(last_delay, Duration::MAX);
+    }
+
+    #[test]
+    fn close_to_tray_drains_pending_repaint_before_hiding_window() {
+        struct CloseToTrayBackend {
+            state: DeviceState,
+            in_tray: bool,
+            hid_count: std::cell::Cell<u32>,
+        }
+        impl SonyBackend for CloseToTrayBackend {
+            fn refresh_devices(&mut self) {}
+            fn is_refreshing(&self) -> bool { false }
+            fn devices(&self) -> &[BluetoothDeviceEntry] { &[] }
+            fn connect(&mut self, _: &BluetoothDeviceEntry) {}
+            fn disconnect(&mut self) {}
+            fn send_action(&mut self, _: DeviceAction) {}
+            fn poll(&mut self) -> bool { false }
+            fn state(&self) -> &DeviceState { &self.state }
+            fn is_connecting(&self) -> bool { false }
+            fn last_error(&self) -> Option<&str> { None }
+            fn clear_error(&mut self) {}
+            fn desktop_prefs(&self) -> Option<DesktopPrefs> {
+                Some(DesktopPrefs { close_to_tray: true, ..Default::default() })
+            }
+            fn set_in_tray(&mut self, hidden: bool) { self.in_tray = hidden; }
+            fn is_backgrounded(&self) -> bool { self.in_tray }
+            fn hide_window(&self) { self.hid_count.set(self.hid_count.get() + 1); }
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = SonyLightApp::new_with_hidden(
+            CloseToTrayBackend {
+                state: DeviceState::default(),
+                in_tray: false,
+                hid_count: std::cell::Cell::new(0),
+            },
+            0.0,
+            false,
+        );
+        // Frame 0..3 (visible): let egui finish initial font/layout warmup, scheduling 4s scan repaint.
+        for f in 0..3 {
+            let _ = ctx.run(egui::RawInput { time: Some(f as f64 * 0.02), ..Default::default() }, |ctx| app.render(ctx));
+        }
+
+        // Next frame (CloseRequested): cancels close, does NOT hide yet while outstanding repaint drains.
+        let mut close_input = egui::RawInput { time: Some(0.1), ..Default::default() };
+        close_input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let out1 = ctx.run(close_input, |ctx| app.render(ctx));
+        let cmds1 = &out1.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(cmds1.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!cmds1.contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(app.backend.hid_count.get(), 0);
+
+        // Pump drain passes until hide_window() fires; on the exact hide frame, repaint_delay MUST be MAX.
+        let mut hide_delay = Duration::ZERO;
+        for step in 1..=4 {
+            let out = ctx.run(egui::RawInput { time: Some(0.1 + step as f64 * 0.02), ..Default::default() }, |ctx| app.render(ctx));
+            let cmds = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert!(cmds.is_empty());
+            if app.backend.hid_count.get() == 1 {
+                hide_delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                break;
+            }
+        }
+        assert_eq!(app.backend.hid_count.get(), 1);
+        assert_eq!(hide_delay, Duration::MAX);
     }
 
     #[test]
@@ -2631,5 +2904,75 @@ mod motion_tests {
         app.backend.shizuku.binder_alive = true;
         click_codec(&mut app);
         assert_eq!(app.backend.codec_calls, [true, false]);
+    }
+
+    #[test]
+    fn english_locale_renders_english_ui_and_language_selector() {
+        struct LangBackend {
+            state: DeviceState,
+            pref: LanguagePref,
+            updated: Vec<LanguagePref>,
+        }
+        impl SonyBackend for LangBackend {
+            fn poll(&mut self) -> bool { false }
+            fn refresh_devices(&mut self) {}
+            fn devices(&self) -> &[BluetoothDeviceEntry] { &[] }
+            fn connect(&mut self, _: &BluetoothDeviceEntry) {}
+            fn disconnect(&mut self) {}
+            fn send_action(&mut self, _: DeviceAction) {}
+            fn state(&self) -> &DeviceState { &self.state }
+            fn is_connecting(&self) -> bool { false }
+            fn last_error(&self) -> Option<&str> { None }
+            fn clear_error(&mut self) {}
+            fn language_pref(&self) -> LanguagePref { self.pref }
+            fn update_language_pref(&mut self, pref: LanguagePref) {
+                self.pref = pref;
+                self.updated.push(pref);
+            }
+        }
+
+        sony_mdr_core::i18n::with_thread_lang(Lang::En, || {
+            let mut app = SonyLightApp::new(
+                LangBackend {
+                    state: DeviceState {
+                        connected: true,
+                        model_name: "WF-1000XM6".into(),
+                        nc_asm: NcAsmState { supported: true, ..Default::default() },
+                        ..Default::default()
+                    },
+                    pref: LanguagePref::Auto,
+                    updated: Vec::new(),
+                },
+                0.0,
+            );
+            app.show_app_settings = true;
+            let ctx = egui::Context::default();
+            let mut run = || {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        Vec2::new(456.0, 740.0),
+                    )),
+                    ..Default::default()
+                };
+                ctx.run(raw, |ctx| app.render(ctx))
+            };
+            let _ = run();
+            let out = run();
+            let labels: Vec<String> = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            for expected in ["Settings", "Release", "Sound", "Connect", "System", "App Settings", "Language", "Auto", "한국어", "English"] {
+                assert!(labels.iter().any(|s| s == expected), "missing {expected} in {labels:?}");
+            }
+            for unexpected in ["앱 설정", "사운드", "연결", "시스템", "제어 해제"] {
+                assert!(!labels.iter().any(|s| s == unexpected), "unexpected Korean label {unexpected} in {labels:?}");
+            }
+        });
     }
 }

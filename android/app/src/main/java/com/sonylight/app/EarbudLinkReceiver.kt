@@ -89,6 +89,7 @@ class EarbudLinkReceiver : BroadcastReceiver() {
             if (intent.action == BluetoothDevice.ACTION_ACL_CONNECTED) {
                 Xm4LowLatency.onXm4AclConnected(context)
             } else {
+                BluetoothBridge.markLeBridgeDirty()
                 Xm4LowLatency.onXm4AclDisconnected(context)
                 Xm4AutoReconnect.syncWatcher(context)
             }
@@ -118,11 +119,10 @@ private class StereoMonitor(private val context: Context) {
     private val adapter = context.getSystemService(BluetoothManager::class.java).adapter
     private val media = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
     private val policy = StereoRecovery()
-    val streams = StreamRecovery(context, worker, audio, ::refresh) { connectMissing(it, true) }
+    val streams = StreamRecovery(context, worker, audio, ::refresh)
     @Volatile var profile: BluetoothLeAudio? = null
         private set
     private var probe: BluetoothGatt? = null
-    private var nativeProbe = false
     private var lastSummary = ""
     private var lastPlaying: Boolean? = null
     private val inspect = Runnable {
@@ -222,21 +222,23 @@ private class StereoMonitor(private val context: Context) {
         streams.inspect(le, devices, pair, playing, charging) {
             audio.mode == AudioManager.MODE_NORMAL && audio.isMusicActive && phoneRoute()
         }
-        val decision = policy.observe(SystemClock.elapsedRealtime(), pair, playing && !streams.busy, charging)
+        val allowProbe = playing && streams.allowLinkProbe && !charging
+        val decision = policy.observe(SystemClock.elapsedRealtime(), pair, allowProbe, charging)
         worker.removeCallbacks(inspect)
         decision.checkAfterMs?.let { worker.postDelayed(inspect, it) }
-        if (!playing || charging || (!nativeProbe && pair.all { it.connected == true }) ||
+        if (!allowProbe || pair.all { it.connected == true } ||
             pair.all { it.connected == false }) closeProbe()
         val target = devices.singleOrNull { it.address == decision.target } ?: return
+        if (!streams.allowTemporaryProbe(target.address, pair) || !phoneRoute() ||
+            le.getConnectionState(target) != BluetoothProfile.STATE_DISCONNECTED) return
         connectMissing(target)
     }
 
     // A temporary, separate GATT client brings up only the missing LE link. Android's
     // bonded LE Audio client can then join it to the stream. Do not subscribe to MDR,
     // write a characteristic, toggle LE Audio or disconnect the working bud.
-    private fun connectMissing(target: BluetoothDevice, native: Boolean = false) {
+    private fun connectMissing(target: BluetoothDevice) {
         closeProbe()
-        nativeProbe = native
         Log.i(TAG, "Requesting missing LE link …${target.address.takeLast(5)}")
         probe = target.connectGatt(context, false, object : BluetoothGattCallback() {
             override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
@@ -253,7 +255,6 @@ private class StereoMonitor(private val context: Context) {
     }
 
     private fun closeProbe() {
-        nativeProbe = false
         worker.removeCallbacks(timeout)
         val old = probe ?: return
         probe = null

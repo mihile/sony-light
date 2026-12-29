@@ -33,12 +33,14 @@ static ISSUE: Mutex<Option<&'static str>> = Mutex::new(None);
 
 pub(crate) fn xm4_issue() -> Option<&'static str> {
     match *ISSUE.lock().ok()? {
-        Some("xm4_endpoint_without_links") => {
-            Some("Windows에 LE 출력만 남아 있습니다. 양쪽 이어버드는 PC와 연결이 끊겼습니다.")
-        }
-        Some("xm4_links_without_endpoint") => {
-            Some("양쪽 이어버드는 연결됐지만 Windows에 LE 오디오 출력이 없습니다.")
-        }
+        Some("xm4_endpoint_without_links") => Some(sony_mdr_core::tr(
+            "Windows에 LE 출력만 남아 있습니다. 양쪽 이어버드는 PC와 연결이 끊겼습니다.",
+            "Only the LE audio output remains in Windows; both earbuds are disconnected from this PC.",
+        )),
+        Some("xm4_links_without_endpoint") => Some(sony_mdr_core::tr(
+            "양쪽 이어버드는 연결됐지만 Windows에 LE 오디오 출력이 없습니다.",
+            "Both earbuds are connected, but Windows has no LE Audio output.",
+        )),
         _ => None,
     }
 }

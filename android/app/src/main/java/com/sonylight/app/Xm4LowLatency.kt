@@ -40,9 +40,7 @@ internal object Xm4LowLatency {
     private const val HELPER_STATUS_URI = "content://com.sonylight.xm4keep.status"
 
     internal const val ACTION_KEEP = "com.sonylight.xm4keep.action.KEEP"
-    internal const val ACTION_RELEASE = "com.sonylight.xm4keep.action.RELEASE"
     internal const val EXTRA_PENDING_CONNECT = "pending_connect"
-    internal const val EXTRA_RELEASE_REASON = "release_reason"
     internal const val EXTRA_CODEC_75MS = "codec_75ms"
     internal const val EXTRA_XM4_MACS = "xm4_macs"
 
@@ -191,17 +189,14 @@ internal object Xm4LowLatency {
         if (Build.VERSION.SDK_INT < 33) return
         val appCtx = context.applicationContext
         cancelPromptNotification(appCtx)
-        if (!isHelperInstalled(appCtx)) return
-        if (isKeeperProcessRunning(appCtx)) {
-            runCatching {
-                appCtx.startService(
-                    Intent()
-                        .setComponent(ComponentName(HELPER_PKG, HELPER_KEEP_SERVICE))
-                        .setAction(ACTION_RELEASE)
-                        .putExtra(EXTRA_RELEASE_REASON, reason)
-                )
-            }.onFailure { Log.w(TAG, "Release helper failed: ${it.javaClass.simpleName}") }
-        }
+        // Even a read-only StatusProvider.call promotes the GAME UID while the
+        // caller is foreground. Stopping an absent service must never wake it.
+        runCatching {
+            val stopped = appCtx.stopService(
+                Intent().setComponent(ComponentName(HELPER_PKG, HELPER_KEEP_SERVICE))
+            )
+            Log.i(TAG, "Release XM4 helper reason=$reason stopped=$stopped")
+        }.onFailure { Log.w(TAG, "Release helper failed: ${it.javaClass.simpleName}") }
     }
 
     /** Called from EarbudLinkReceiver when an XM4 LE Audio bud connects via ACL. */
@@ -237,7 +232,7 @@ internal object Xm4LowLatency {
             ColdAction.POST_NOTIFICATION -> postPromptNotification(appCtx, pendingConnect = true)
         }
         mainHandler.postDelayed({
-            if (isKeeperProcessRunning(appCtx)) {
+            if (isXm4LeConnected(appCtx) && isKeeperProcessRunning(appCtx)) {
                 ShizukuCodec.refreshLiveCodecAsync(appCtx, applySavedIfNeeded = true)
             }
         }, 1200L)
@@ -311,7 +306,11 @@ internal object Xm4LowLatency {
     private fun postPromptNotification(context: Context, pendingConnect: Boolean) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_PROMPT, "XM4 안정화 알림", NotificationManager.IMPORTANCE_LOW).apply {
+            NotificationChannel(
+                CHANNEL_PROMPT,
+                AppLocale.tr("XM4 안정화 알림", "XM4 Stability Alert", context),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
                 setShowBadge(false)
             }
         )
@@ -323,8 +322,8 @@ internal object Xm4LowLatency {
         )
         val notif = Notification.Builder(context, CHANNEL_PROMPT)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("WF-1000XM4 LE 오디오 안정화")
-            .setContentText("탭하여 저지연 모드 시작")
+            .setContentTitle(AppLocale.tr("WF-1000XM4 LE 오디오 안정화", "WF-1000XM4 LE Audio Stability", context))
+            .setContentText(AppLocale.tr("탭하여 저지연 모드 시작", "Tap to start low-latency mode", context))
             .setAutoCancel(true)
             .setContentIntent(armPending)
             .build()

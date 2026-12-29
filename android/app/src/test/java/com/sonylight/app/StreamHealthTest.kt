@@ -37,6 +37,19 @@ class StreamHealthTest {
         assertTrue(parse(dump(on,on))!!.stereo)
         assertNull(parse(dump(off,off))?.missing)
     }
+    @Test fun earlyDumpGetsBoundedReadOnlyRechecks() {
+        val policy = StreamPolicy()
+        assertTrue(policy.recheckSetup(null))
+        assertTrue(policy.recheckSetup(parse(dump().replace("MEDIA", "UNSPEC"))))
+        assertFalse(policy.recheckSetup(null))
+        assertFalse(policy.recheckSetup(null))
+        assertFalse(policy.recheckSetup(parse(dump(on, on))))
+        assertTrue(policy.recheckSetup(null))
+        assertTrue(policy.recheckSetup(null))
+        assertFalse(policy.recheckSetup(null))
+        policy.endPlayback()
+        assertTrue(policy.recheckSetup(null))
+    }
     @Test fun staleJavaConnectedRequiresMissingNativeHandleAndLivePeer() {
         val one = dump(on, off).replace("2 connected", "1 connected")
             .replace("aa:02]: CONNECTED (0x01), Encrypted",
@@ -51,13 +64,38 @@ class StreamHealthTest {
         val policy = StreamPolicy()
         assertNull(policy.observe(0, parse(dump(on,off))))
         assertNull(policy.observe(4000, health))
-        assertEquals(right.address, policy.observe(8000, health))
+        assertNull(policy.observe(8000, health))
+        assertNull(policy.observe(12000, health))
+        assertNull(policy.observe(13000, parse(dump(on,off))))
+        assertEquals(right.address, policy.observe(17000, parse(dump(on,off))))
     }
     @Test fun staleHistoryWrongDeviceOrGroup() {
         assertNull(parse(dump().replace("Active Groups:", "History:")))
         assertNull(parse(dump().replace("aa:01", "ab:01")))
         assertNull(parse(dump().replace("gID): 7", "gID): 8")))
         assertNull(StreamHealth.parse(dump().lineSequence(), listOf(left, right.copy(connected=false))))
+    }
+    @Test fun javaConnectedButNativeProfileRejectedWithAclStillPresent() {
+        val broken = dump(on, off).replace("2 connected", "1 connected")
+            .replace("aa:02]: CONNECTED (0x01), Encrypted",
+                "aa:02]: DISCONNECTED (0x00), Unecrypted, conn_id: -1, acl_handle: 5, mtu: 0")
+        val h = parse(broken)!!
+        assertEquals(right.address, h.detachedProfile)
+        assertEquals("오른쪽", h.missingSide)
+        assertNull(h.absentLink)
+        val policy = StreamPolicy()
+        for (t in 0L..12000L step 2000L) assertNull(policy.observe(t, h))
+        assertNull(parse(broken.replace("handle: 5", "handle: 65535")))
+        assertNull(parse(broken.replace("1 connected", "2 connected")))
+        assertNull(parse(broken.replace("conn_id: -1", "conn_id: 42")))
+        assertNull(parse(broken.replace(on, off)))
+        assertNull(parse(broken.replace("MEDIA", "CONVERSATIONAL")))
+    }
+    @Test fun serviceDiscoveryMustIncludeAscsAndPacs() {
+        fun uuid(id: String) = java.util.UUID.fromString("0000$id-0000-1000-8000-00805f9b34fb")
+        assertFalse(hasLeAudioServices(setOf(uuid("180f"), uuid("184e"))))
+        assertFalse(hasLeAudioServices(setOf(uuid("1850"))))
+        assertTrue(hasLeAudioServices(setOf(uuid("184e"), uuid("1850"))))
     }
     @Test fun missingRowAndUnknownStateFailClosed() {
         assertNull(parse(dump().substringBeforeLast("3 false")))

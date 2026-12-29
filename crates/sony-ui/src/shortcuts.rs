@@ -1,14 +1,16 @@
 use egui::{Align, Context, Event, Key, KeyboardShortcut, Layout, Modifiers, RichText, Ui, Vec2};
-use sony_mdr_core::{DeviceAction, DeviceState, NcAsmMode};
+use sony_mdr_core::{tr, DeviceAction, DeviceState, NcAsmMode};
 
 use crate::theme::{centered_button, hairline, toggle_switch, SONY_BLUE, SURFACE_CONTROL};
 
-const LABELS: [&str; 4] = [
-    "노이즈 캔슬링 (ANC)",
-    "주변 사운드",
-    "주변 사운드 제어 끄기",
-    "배터리 잔량 새로고침",
-];
+fn shortcut_label(index: usize) -> &'static str {
+    match index {
+        0 => tr("노이즈 캔슬링 (ANC)", "Noise Cancelling (ANC)"),
+        1 => tr("주변 사운드", "Ambient Sound"),
+        2 => tr("주변 사운드 제어 끄기", "Ambient Sound Control Off"),
+        _ => tr("배터리 잔량 새로고침", "Refresh Battery"),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shortcuts {
@@ -128,7 +130,7 @@ impl Shortcuts {
         if index == 3 {
             return Some((
                 DeviceAction::RefreshBattery,
-                "배터리 정보를 새로고침했습니다.",
+                tr("배터리 정보를 새로고침했습니다.", "Battery info refreshed."),
             ));
         }
         let nc = &state.nc_asm;
@@ -153,7 +155,7 @@ impl Shortcuts {
                 auto_ambient_sensitivity: nc.auto_ambient_sensitivity,
                 wind_noise_reduction: nc.wind_noise_reduction,
             },
-            LABELS[index],
+            shortcut_label(index),
         ))
     }
 }
@@ -192,7 +194,7 @@ pub(super) fn draw(ui: &mut Ui, prefs: &mut Shortcuts, recording: &mut Option<us
     let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(
         ui.ctx(), id, prefs.enabled,
     ).show_header(ui, |ui| {
-        let title = RichText::new("키보드 단축키").size(13.5);
+        let title = RichText::new(tr("키보드 단축키", "Keyboard Shortcuts")).size(13.5);
         expand = ui.add(egui::Label::new(title).sense(egui::Sense::click())).clicked();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if toggle_switch(ui, &mut prefs.enabled).changed() {
@@ -210,7 +212,8 @@ pub(super) fn draw(ui: &mut Ui, prefs: &mut Shortcuts, recording: &mut Option<us
 }
 
 fn draw_bindings(ui: &mut Ui, prefs: &mut Shortcuts, recording: &mut Option<usize>) {
-    for (index, title) in LABELS.into_iter().enumerate() {
+    for index in 0..4 {
+        let title = shortcut_label(index);
         ui.add_space(6.0);
         if index != 0 {
             hairline(ui);

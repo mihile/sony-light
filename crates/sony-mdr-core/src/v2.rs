@@ -1136,8 +1136,13 @@ pub fn handle_v2_t1_payload(
                 let slot = gs_inquired_to_slot(payload[1]);
                 let setting_type = payload[2];
                 let mut off = 4;
-                let title = read_prefixed_string(payload, &mut off)
-                    .unwrap_or_else(|| format!("일반 설정 {}", slot + 1));
+                let title = read_prefixed_string(payload, &mut off).unwrap_or_else(|| {
+                    if crate::i18n::is_ko() {
+                        format!("일반 설정 {}", slot + 1)
+                    } else {
+                        format!("General Setting {}", slot + 1)
+                    }
+                });
                 let subtitle = read_prefixed_string(payload, &mut off).unwrap_or_default();
                 let value = if setting_type == 0x01 {
                     let mut opts = Vec::new();
@@ -1276,9 +1281,23 @@ pub fn handle_v2_t2_payload(
                         {
                             state.multipoint.last_switch_error = true;
                             state.multipoint.last_switch_notice = Some(match payload[3] {
-                                0x02 => "통화 중에는 재생 기기 설정을 변경할 수 없습니다.".to_string(),
-                                0x04 => "음성 비서 동작 중에는 변경할 수 없습니다.".to_string(),
-                                code => format!("재생 전환 제어 응답 오류 (0x{code:02X})"),
+                                0x02 => crate::i18n::tr(
+                                    "통화 중에는 재생 기기 설정을 변경할 수 없습니다.",
+                                    "Cannot change playback device settings during a call.",
+                                )
+                                .to_string(),
+                                0x04 => crate::i18n::tr(
+                                    "음성 비서 동작 중에는 변경할 수 없습니다.",
+                                    "Cannot change while the voice assistant is active.",
+                                )
+                                .to_string(),
+                                code => {
+                                    if crate::i18n::is_ko() {
+                                        format!("재생 전환 제어 응답 오류 (0x{code:02X})")
+                                    } else {
+                                        format!("Playback switch control error (0x{code:02X})")
+                                    }
+                                }
                             });
                         }
                     }
@@ -1317,8 +1336,11 @@ pub fn handle_v2_t2_payload(
                     // Acceptance is not a route report. Keep the previous source
                     // until PERI_RET_PARAM / PERI_NTFY_PARAM confirms playback_id.
                     state.multipoint.last_switch_error = false;
-                    state.multipoint.last_switch_notice =
-                        Some(format!("이어폰이 {target_name} 전환 요청을 받았습니다. 선택 기기 확인 중…"));
+                    state.multipoint.last_switch_notice = Some(if crate::i18n::is_ko() {
+                        format!("이어폰이 {target_name} 전환 요청을 받았습니다. 선택 기기 확인 중…")
+                    } else {
+                        format!("Headset accepted switch to {target_name}. Confirming active device…")
+                    });
                     let inq = if state.multipoint.with_cod {
                         t2::peri::PAIRING_WITH_COD
                     } else {
@@ -1332,14 +1354,32 @@ pub fn handle_v2_t2_payload(
                     state.multipoint.last_switch_error = true;
                     let mut followups = Vec::new();
                     state.multipoint.last_switch_notice = Some(match result {
-                        0x02 => "통화 중에는 재생 기기를 전환할 수 없습니다.".to_string(),
+                        0x02 => crate::i18n::tr(
+                            "통화 중에는 재생 기기를 전환할 수 없습니다.",
+                            "Cannot switch playback device during a call.",
+                        )
+                        .to_string(),
                         0x03 => {
                             // A peer may have initiated the switch. Only the session
                             // knows whether this app has a matching user request.
-                            "대상 기기의 오디오 연결이 준비되지 않았습니다. 연결 후 재생해 주세요.".to_string()
+                            crate::i18n::tr(
+                                "대상 기기의 오디오 연결이 준비되지 않았습니다. 연결 후 재생해 주세요.",
+                                "Audio connection is not ready on the target device. Connect and start playback.",
+                            )
+                            .to_string()
                         }
-                        0x04 => "음성 비서 동작 중에는 재생 기기를 전환할 수 없습니다.".to_string(),
-                        code => format!("재생 기기 전환에 실패했습니다 (오류 코드 0x{code:02X})."),
+                        0x04 => crate::i18n::tr(
+                            "음성 비서 동작 중에는 재생 기기를 전환할 수 없습니다.",
+                            "Cannot switch playback device while the voice assistant is active.",
+                        )
+                        .to_string(),
+                        code => {
+                            if crate::i18n::is_ko() {
+                                format!("재생 기기 전환에 실패했습니다 (오류 코드 0x{code:02X}).")
+                            } else {
+                                format!("Failed to switch playback device (error 0x{code:02X}).")
+                            }
+                        }
                     });
                     // Re-query paired devices to ensure the active playback indicator stays accurate
                     let inq = if state.multipoint.with_cod {

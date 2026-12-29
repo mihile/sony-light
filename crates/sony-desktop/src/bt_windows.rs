@@ -1,5 +1,6 @@
 //! Windows native Bluetooth (Classic RFCOMM + WinRT BLE GATT) backend.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -74,7 +75,7 @@ pub(crate) mod win_bt {
             let mut data: WSADATA = zeroed();
             let res = WSAStartup(0x0202, &mut data);
             if res != 0 {
-                return Err(format!("WSAStartup 실패 (코드 {res})"));
+                return Err(if is_ko() { format!("WSAStartup 실패 (코드 {res})") } else { format!("WSAStartup failed (code {res})") });
             }
         }
         Ok(())
@@ -231,15 +232,15 @@ pub(crate) mod win_bt {
     pub fn parse_mac_u64(mac: &str) -> Result<u64, String> {
         let hex: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
         if hex.len() != 12 {
-            return Err(format!("잘못된 MAC 주소 형식: {mac}"));
+            return Err(if is_ko() { format!("잘못된 MAC 주소 형식: {mac}") } else { format!("Invalid MAC address: {mac}") });
         }
-        u64::from_str_radix(&hex, 16).map_err(|e| format!("MAC 파싱 오류: {e}"))
+        u64::from_str_radix(&hex, 16).map_err(|e| if is_ko() { format!("MAC 파싱 오류: {e}") } else { format!("MAC parse error: {e}") })
     }
 
     pub fn parse_guid(uuid: &str) -> Result<GUID, String> {
         let clean: String = uuid.chars().filter(|c| c.is_ascii_hexdigit()).collect();
         if clean.len() != 32 {
-            return Err(format!("잘못된 UUID: {uuid}"));
+            return Err(if is_ko() { format!("잘못된 UUID: {uuid}") } else { format!("Invalid UUID: {uuid}") });
         }
         let d1 = u32::from_str_radix(&clean[0..8], 16).map_err(|e| e.to_string())?;
         let d2 = u16::from_str_radix(&clean[8..12], 16).map_err(|e| e.to_string())?;
@@ -417,15 +418,16 @@ pub(crate) mod win_bt {
                             }
                         }
                         if e.timed_out || e.net_unreach || e.conn_reset {
-                            return Err(format!("RFCOMM {tag} 연결 실패 (ch.{port}: {})", e.msg));
+                            return Err(if is_ko() { format!("RFCOMM {tag} 연결 실패 (ch.{port}: {})", e.msg) } else { format!("RFCOMM {tag} connect failed (ch.{port}: {})", e.msg) });
                         }
                         return Self::connect_uuid(mac, uuid, 15)
                             .map(|s| (s, label))
                             .map_err(|e2| {
-                                format!(
-                                    "RFCOMM {tag} 연결 실패 (ch.{port}: {} / SDP: {})",
-                                    e.msg, e2.msg
-                                )
+                                    if is_ko() {
+                                        format!("RFCOMM {tag} 연결 실패 (ch.{port}: {} / SDP: {})", e.msg, e2.msg)
+                                    } else {
+                                        format!("RFCOMM {tag} connect failed (ch.{port}: {} / SDP: {})", e.msg, e2.msg)
+                                    }
                             });
                     }
                 }
@@ -462,10 +464,11 @@ pub(crate) mod win_bt {
                 Ok(s) => Ok((s, "Windows RFCOMM v2")),
                 Err(err_v2) => match Self::connect_uuid(mac, SERVICE_UUID_V1, 10) {
                     Ok(s) => Ok((s, "Windows RFCOMM v1")),
-                    Err(err_v1) => Err(format!(
-                        "RFCOMM 연결 실패 (v2: {} / v1: {})",
-                        err_v2.msg, err_v1.msg
-                    )),
+                    Err(err_v1) => Err(if is_ko() {
+                        format!("RFCOMM 연결 실패 (v2: {} / v1: {})", err_v2.msg, err_v1.msg)
+                    } else {
+                        format!("RFCOMM connect failed (v2: {} / v1: {})", err_v2.msg, err_v1.msg)
+                    }),
                 },
             }
         }
@@ -479,6 +482,15 @@ pub(crate) mod win_bt {
                 Ok(s) => Ok((s, "Windows RFCOMM v2 (direct)")),
                 Err(_) => Self::connect_auto(mac),
             }
+        }
+
+        /// Brief on-demand Classic ACL pull via cached RFCOMM v2 channel.
+        /// Used when Classic A2DP (`AltA2DP`) is disabled so clicking LC3 on PC can still
+        /// cleanly pull XM4 off Mobile LC3 without exposing an always-on Classic audio sink.
+        pub fn pull_classic_acl(mac: &str, timeout_secs: i32) -> Result<Self, String> {
+            init_winsock()?;
+            let port = resolve_cached_rfcomm_port(mac, SERVICE_UUID_V2).unwrap_or(9);
+            Self::connect_direct_port(mac, port, timeout_secs).map_err(|e| e.msg)
         }
 
         fn connect_direct_port(
@@ -527,7 +539,7 @@ pub(crate) mod win_bt {
             unsafe {
                 let sock = socket(AF_BTH, SOCK_STREAM, BTHPROTO_RFCOMM).map_err(|e| {
                     RfcommConnectErr {
-                        msg: format!("RFCOMM 소켓 생성 실패: {e}"),
+                        msg: if is_ko() { format!("RFCOMM 소켓 생성 실패: {e}") } else { format!("Failed to create RFCOMM socket: {e}") },
                         timed_out: false,
                         addr_in_use: false,
                         net_unreach: false,
@@ -536,7 +548,7 @@ pub(crate) mod win_bt {
                 })?;
                 if sock == INVALID_SOCKET {
                     return Err(RfcommConnectErr {
-                        msg: "RFCOMM 소켓 핸들 생성 실패".to_string(),
+                        msg: tr("RFCOMM 소켓 핸들 생성 실패", "Failed to create RFCOMM socket handle").to_string(),
                         timed_out: false,
                         addr_in_use: false,
                         net_unreach: false,
@@ -549,7 +561,7 @@ pub(crate) mod win_bt {
                     let err = windows::Win32::Networking::WinSock::WSAGetLastError().0;
                     let _ = closesocket(sock);
                     return Err(RfcommConnectErr {
-                        msg: format!("논블로킹 모드 설정 실패 (WSA {err})"),
+                        msg: if is_ko() { format!("논블로킹 모드 설정 실패 (WSA {err})") } else { format!("Failed to set non-blocking mode (WSA {err})") },
                         timed_out: false,
                         addr_in_use: false,
                         net_unreach: false,
@@ -593,7 +605,7 @@ pub(crate) mod win_bt {
                     if err != WSAEWOULDBLOCK && err != WSAEINPROGRESS {
                         let _ = closesocket(sock);
                         return Err(RfcommConnectErr {
-                            msg: format!("RFCOMM 연결 실패 (WSA {err})"),
+                            msg: if is_ko() { format!("RFCOMM 연결 실패 (WSA {err})") } else { format!("RFCOMM connect failed (WSA {err})") },
                             timed_out: false,
                             addr_in_use: err == 10048,
                             net_unreach: err == 10051,
@@ -610,7 +622,7 @@ pub(crate) mod win_bt {
                     if sel <= 0 {
                         let _ = closesocket(sock);
                         return Err(RfcommConnectErr {
-                            msg: "RFCOMM 연결 시간 초과".to_string(),
+                            msg: tr("RFCOMM 연결 시간 초과", "RFCOMM connection timed out").to_string(),
                             timed_out: true,
                             addr_in_use: false,
                             net_unreach: false,
@@ -629,7 +641,7 @@ pub(crate) mod win_bt {
                         );
                         let _ = closesocket(sock);
                         return Err(RfcommConnectErr {
-                            msg: format!("RFCOMM 연결 거부 (WSA {so_err})"),
+                            msg: if is_ko() { format!("RFCOMM 연결 거부 (WSA {so_err})") } else { format!("RFCOMM connection refused (WSA {so_err})") },
                             timed_out: so_err == 10060,
                             addr_in_use: so_err == 10048,
                             net_unreach: so_err == 10051,
@@ -648,7 +660,7 @@ pub(crate) mod win_bt {
                 if n > 0 {
                     offset += n as usize;
                 } else if n == 0 {
-                    return Err("블루투스 전송 실패 (연결 끊김)".to_string());
+                    return Err(tr("블루투스 전송 실패 (연결 끊김)", "Bluetooth send failed (disconnected)").to_string());
                 } else {
                     let err = unsafe { windows::Win32::Networking::WinSock::WSAGetLastError().0 };
                     if err == WSAEWOULDBLOCK || err == WSAEINPROGRESS {
@@ -659,10 +671,10 @@ pub(crate) mod win_bt {
                         };
                         let sel = unsafe { select(0, None, Some(&mut writefds), None, Some(&tv)) };
                         if sel <= 0 {
-                            return Err("블루투스 전송 시간 초과".to_string());
+                            return Err(tr("블루투스 전송 시간 초과", "Bluetooth send timed out").to_string());
                         }
                     } else {
-                        return Err(format!("블루투스 전송 오류 (WSA {err})"));
+                        return Err(if is_ko() { format!("블루투스 전송 오류 (WSA {err})") } else { format!("Bluetooth send error (WSA {err})") });
                     }
                 }
             }
@@ -691,7 +703,7 @@ pub(crate) mod win_bt {
                 }
                 if sel < 0 {
                     let err = windows::Win32::Networking::WinSock::WSAGetLastError().0;
-                    return Err(format!("블루투스 폴링 오류 (WSA {err})"));
+                    return Err(if is_ko() { format!("블루투스 폴링 오류 (WSA {err})") } else { format!("Bluetooth poll error (WSA {err})") });
                 }
                 if exceptfds.fd_count > 0 {
                     let mut so_err: i32 = 0;
@@ -703,19 +715,19 @@ pub(crate) mod win_bt {
                         windows::core::PSTR(&mut so_err as *mut i32 as *mut u8),
                         &mut len,
                     );
-                    return Err(format!("블루투스 연결 중단 (WSA {so_err})"));
+                    return Err(if is_ko() { format!("블루투스 연결 중단 (WSA {so_err})") } else { format!("Bluetooth connection aborted (WSA {so_err})") });
                 }
                 let n = recv(self.sock, buf, Default::default());
                 if n > 0 {
                     Ok(Some(n as usize))
                 } else if n == 0 {
-                    Err("기기가 연결을 종료했습니다.".to_string())
+                    Err(tr("기기가 연결을 종료했습니다.", "Device closed the connection.").to_string())
                 } else {
                     let err = windows::Win32::Networking::WinSock::WSAGetLastError().0;
                     if err == WSAEWOULDBLOCK || err == WSAEINPROGRESS {
                         Ok(None)
                     } else {
-                        Err(format!("블루투스 수신 오류 (WSA {err})"))
+                        Err(if is_ko() { format!("블루투스 수신 오류 (WSA {err})") } else { format!("Bluetooth receive error (WSA {err})") })
                     }
                 }
             }
@@ -753,21 +765,21 @@ pub(crate) mod win_bt {
             let target_uuid = parse_guid(SERVICE_UUID_BLE)?;
 
             let device = BluetoothLEDevice::FromBluetoothAddressAsync(bt_addr)
-                .map_err(|e| format!("BLE 장치 열기 실패: {e}"))?
+                .map_err(|e| if is_ko() { format!("BLE 장치 열기 실패: {e}") } else { format!("Failed to open BLE device: {e}") })?
                 .get()
-                .map_err(|e| format!("BLE 장치 응답 실패: {e}"))?;
+                .map_err(|e| if is_ko() { format!("BLE 장치 응답 실패: {e}") } else { format!("BLE device open failed: {e}") })?;
 
             let find_service_and_chars = |mode: BluetoothCacheMode| -> Result<(GattDeviceService, GattCharacteristic, GattCharacteristic, bool), String> {
                 let services_res = device
                     .GetGattServicesWithCacheModeAsync(mode)
-                    .map_err(|e| format!("GATT 서비스 조회 실패: {e}"))?
+                    .map_err(|e| if is_ko() { format!("GATT 서비스 조회 실패: {e}") } else { format!("GATT service query failed: {e}") })?
                     .get()
-                    .map_err(|e| format!("GATT 서비스 응답 실패: {e}"))?;
+                    .map_err(|e| if is_ko() { format!("GATT 서비스 응답 실패: {e}") } else { format!("GATT service response failed: {e}") })?;
 
                 if services_res.Status().map_err(|e| e.to_string())?
                     != GattCommunicationStatus::Success
                 {
-                    return Err("BLE GATT 서비스 검색 실패 (기기 연결 상태를 확인하세요)".to_string());
+                    return Err(tr("BLE GATT 서비스 검색 실패 (기기 연결 상태를 확인하세요)", "BLE GATT service discovery failed (check device connection)").to_string());
                 }
 
                 let services = services_res.Services().map_err(|e| e.to_string())?;
@@ -781,19 +793,19 @@ pub(crate) mod win_bt {
                     }
                 }
                 let service = target_svc.ok_or_else(|| {
-                    format!("Sony BLE MDR 서비스({SERVICE_UUID_BLE})를 찾을 수 없습니다.")
+                    if is_ko() { format!("Sony BLE MDR 서비스({SERVICE_UUID_BLE})를 찾을 수 없습니다.") } else { format!("Sony BLE MDR service ({SERVICE_UUID_BLE}) not found.") }
                 })?;
 
                 let chars_res = service
                     .GetCharacteristicsWithCacheModeAsync(mode)
-                    .map_err(|e| format!("GATT 특성 조회 실패: {e}"))?
+                    .map_err(|e| if is_ko() { format!("GATT 특성 조회 실패: {e}") } else { format!("GATT characteristic query failed: {e}") })?
                     .get()
-                    .map_err(|e| format!("GATT 특성 응답 실패: {e}"))?;
+                    .map_err(|e| if is_ko() { format!("GATT 특성 응답 실패: {e}") } else { format!("GATT characteristic response failed: {e}") })?;
 
                 if chars_res.Status().map_err(|e| e.to_string())?
                     != GattCommunicationStatus::Success
                 {
-                    return Err("GATT 특성 목록 획득 실패".to_string());
+                    return Err(tr("GATT 특성 목록 획득 실패", "Failed to list GATT characteristics").to_string());
                 }
 
                 let chars = chars_res.Characteristics().map_err(|e| e.to_string())?;
@@ -819,16 +831,21 @@ pub(crate) mod win_bt {
                     }
                 }
 
-                let write_char = write_char.ok_or("쓰기 가능한 BLE 특성을 찾지 못했습니다.")?;
-                let notify_char = notify_char.ok_or("알림 가능한 BLE 특성을 찾지 못했습니다.")?;
+                let write_char = write_char.ok_or_else(|| tr("쓰기 가능한 BLE 특성을 찾지 못했습니다.", "Writable BLE characteristic not found.").to_string())?;
+                let notify_char = notify_char.ok_or_else(|| tr("알림 가능한 BLE 특성을 찾지 못했습니다.", "Notifiable BLE characteristic not found.").to_string())?;
                 Ok((service, write_char, notify_char, write_without_response))
             };
 
             // Try Windows GATT cache first for fast XM6 takeover/rebind; fall back to uncached OTA discovery.
             let (service, write_char, notify_char, write_without_response) =
-                match find_service_and_chars(BluetoothCacheMode::Cached) {
+                match find_service_and_chars(BluetoothCacheMode::Cached)
+                    .or_else(|_| find_service_and_chars(BluetoothCacheMode::Uncached))
+                {
                     Ok(found) => found,
-                    Err(_) => find_service_and_chars(BluetoothCacheMode::Uncached)?,
+                    Err(e) => {
+                        let _ = device.Close();
+                        return Err(e);
+                    }
                 };
 
             let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -853,27 +870,27 @@ pub(crate) mod win_bt {
 
             let notify_token = notify_char
                 .ValueChanged(&handler)
-                .map_err(|e| format!("BLE 알림 핸들러 등록 실패: {e}"))?;
+                .map_err(|e| if is_ko() { format!("BLE 알림 핸들러 등록 실패: {e}") } else { format!("Failed to register BLE notify handler: {e}") })?;
 
             let cccd = notify_char
                 .WriteClientCharacteristicConfigurationDescriptorAsync(
                     GattClientCharacteristicConfigurationDescriptorValue::Notify,
                 )
-                .map_err(|e| format!("BLE Notify 구독 실패: {e}"))?
+                .map_err(|e| if is_ko() { format!("BLE Notify 구독 실패: {e}") } else { format!("Failed to subscribe BLE Notify: {e}") })?
                 .get()
-                .map_err(|e| format!("BLE Notify 구독 응답 실패: {e}"))?;
+                .map_err(|e| if is_ko() { format!("BLE Notify 구독 응답 실패: {e}") } else { format!("BLE Notify subscribe response failed: {e}") })?;
 
             if cccd != GattCommunicationStatus::Success {
                 let cccd2 = notify_char
                     .WriteClientCharacteristicConfigurationDescriptorAsync(
                         GattClientCharacteristicConfigurationDescriptorValue::Indicate,
                     )
-                    .map_err(|e| format!("BLE Indicate 구독 실패: {e}"))?
+                    .map_err(|e| if is_ko() { format!("BLE Indicate 구독 실패: {e}") } else { format!("Failed to subscribe BLE Indicate: {e}") })?
                     .get()
-                    .map_err(|e| format!("BLE Indicate 구독 응답 실패: {e}"))?;
+                    .map_err(|e| if is_ko() { format!("BLE Indicate 구독 응답 실패: {e}") } else { format!("BLE Indicate subscribe response failed: {e}") })?;
                 if cccd2 != GattCommunicationStatus::Success {
                     let _ = notify_char.RemoveValueChanged(notify_token);
-                    return Err("BLE 알림(CCCD) 활성화 실패".to_string());
+                    return Err(tr("BLE 알림(CCCD) 활성화 실패", "Failed to enable BLE notifications (CCCD)").to_string());
                 }
             }
 
@@ -915,11 +932,11 @@ pub(crate) mod win_bt {
             let status = self
                 .write_char
                 .WriteValueWithOptionAsync(&buffer, opt)
-                .map_err(|e| format!("BLE 전송 오류: {e}"))?
+                .map_err(|e| if is_ko() { format!("BLE 전송 오류: {e}") } else { format!("BLE write error: {e}") })?
                 .get()
-                .map_err(|e| format!("BLE 전송 응답 오류: {e}"))?;
+                .map_err(|e| if is_ko() { format!("BLE 전송 응답 오류: {e}") } else { format!("BLE write response error: {e}") })?;
             if status != GattCommunicationStatus::Success {
-                return Err(format!("BLE GATT 쓰기 실패 (status={})", status.0));
+                return Err(if is_ko() { format!("BLE GATT 쓰기 실패 (status={})", status.0) } else { format!("BLE GATT write failed (status={})", status.0) });
             }
             if let Ok(mut guard) = self.last_write.lock() {
                 *guard = Some(Instant::now());
@@ -937,7 +954,7 @@ pub(crate) mod win_bt {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    Err("BLE 알림 채널이 종료되었습니다.".to_string())
+                    Err(tr("BLE 알림 채널이 종료되었습니다.", "BLE notification channel closed.").to_string())
                 }
             }
         }
@@ -1018,9 +1035,15 @@ pub(crate) mod win_bt {
                 let (sock, label) = RfcommSocket::connect_auto(&classic.mac)?;
                 return Ok((WinTransport::Rfcomm(sock), label));
             }
-            return Err(format!(
-                "이 LE 오디오 기기는 BLE 앱 제어를 지원하지 않습니다.\nWindows 블루투스 설정에서 클래식 '{target_norm}' 기기도 함께 페어링해 주세요.\n({last_ble_err})"
-            ));
+            return Err(if is_ko() {
+                format!(
+                    "이 LE 오디오 기기는 BLE 앱 제어를 지원하지 않습니다.\nWindows 블루투스 설정에서 클래식 '{target_norm}' 기기도 함께 페어링해 주세요.\n({last_ble_err})"
+                )
+            } else {
+                format!(
+                    "This LE Audio device does not support BLE app control.\nPlease also pair the classic '{target_norm}' device in Windows Bluetooth settings.\n({last_ble_err})"
+                )
+            });
         }
 
         match RfcommSocket::connect_auto(mac) {
@@ -1036,9 +1059,11 @@ pub(crate) mod win_bt {
                         }
                     }
                 }
-                Err(format!(
-                    "기기에 연결할 수 없습니다.\n({rfcomm_err})"
-                ))
+                Err(if is_ko() {
+                    format!("기기에 연결할 수 없습니다.\n({rfcomm_err})")
+                } else {
+                    format!("Unable to connect to device.\n({rfcomm_err})")
+                })
             }
         }
     }
@@ -1058,7 +1083,7 @@ pub(crate) mod win_bt {
                 }
             }
         }
-        Err("BLE GATT 폴백 연결 실패".to_string())
+        Err(tr("BLE GATT 폴백 연결 실패", "BLE GATT fallback connection failed").to_string())
     }
 
     const UUID_GATT_BATTERY_SVC: &str = "0000180F-0000-1000-8000-00805F9B34FB";
@@ -1117,12 +1142,16 @@ pub(crate) mod win_bt {
             .unwrap_or(false)
     }
 
-    fn bud_connected(mac: &str) -> Option<bool> {
-        let addr = parse_mac_u64(mac).ok()?;
+    fn bud_connected_u64(addr: u64) -> Option<bool> {
         let dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr).ok()?.get().ok()?;
         let status = dev.ConnectionStatus().ok();
         let _ = dev.Close();
         status.map(|s| s == BluetoothConnectionStatus::Connected)
+    }
+
+    fn bud_connected(mac: &str) -> Option<bool> {
+        let addr = parse_mac_u64(mac).ok()?;
+        bud_connected_u64(addr)
     }
 
     pub fn are_all_buds_connected(buds: &[(String, String)]) -> bool {
@@ -1284,38 +1313,21 @@ pub(crate) mod win_bt {
         None
     }
 
-    struct BudMonitor {
-        side: BudSide,
-        device: BluetoothLEDevice,
-        battery_svc: Option<GattDeviceService>,
-        battery_char: Option<GattCharacteristic>,
-        notify_token: Option<i64>,
-    }
-
-    impl Drop for BudMonitor {
-        fn drop(&mut self) {
-            if let (Some(ch), Some(tok)) = (&self.battery_char, self.notify_token.take()) {
-                let _ = ch.RemoveValueChanged(tok);
-            }
-            if let Some(svc) = self.battery_svc.take() {
-                let _ = svc.Close();
-            }
-            let _ = self.device.Close();
-        }
-    }
-
-    /// Passive, zero-interruption BLE GATT monitor for LE Audio buds (180F Battery + 180A Device Info).
+    /// Handle-free BLE GATT battery/info reader for LE Audio buds (180F + 180A).
+    /// Never holds persistent BluetoothLEDevice handles or ValueChanged/CCCD subscriptions:
+    /// on Windows 11, an active ValueChanged subscription pins both buds in bthle.sys's
+    /// auto-reconnect accept list and causes Windows to immediately steal XM4 back when
+    /// another host (e.g. Android) switches to LC3, while consuming offload slots (BTHUSB 32).
     pub struct BleLeAudioMonitor {
-        buds: Vec<BudMonitor>,
+        buds: Vec<(BudSide, u64)>,
         pub model_name: String,
         pub fw_version: String,
-        rx: Receiver<(BudSide, u8)>,
+        initial: std::sync::Mutex<Vec<(BudSide, u8)>>,
     }
 
     impl BleLeAudioMonitor {
         pub fn open(lea_buds: &[(String, String)]) -> Self {
             init_com_mta();
-            let (tx, rx) = mpsc::channel::<(BudSide, u8)>();
             let bat_svc_uuid = parse_guid(UUID_GATT_BATTERY_SVC).unwrap();
             let bat_lvl_uuid = parse_guid(UUID_GATT_BATTERY_LEVEL).unwrap();
             let dev_info_uuid = parse_guid(UUID_GATT_DEVICE_INFO_SVC).unwrap();
@@ -1323,11 +1335,15 @@ pub(crate) mod win_bt {
             let fw_uuid = parse_guid(UUID_GATT_FW_REVISION).unwrap();
 
             let mut buds = Vec::new();
+            let mut initial = Vec::new();
             let mut model_name = String::new();
             let mut fw_version = String::new();
 
             for (raw_name, mac) in lea_buds {
                 let Ok(addr) = parse_mac_u64(mac) else { continue };
+                let side = BudSide::from_raw_name(raw_name);
+                buds.push((side, addr));
+
                 let Ok(op) = BluetoothLEDevice::FromBluetoothAddressAsync(addr) else {
                     continue;
                 };
@@ -1336,7 +1352,6 @@ pub(crate) mod win_bt {
                     let _ = dev.Close();
                     continue;
                 }
-                let side = BudSide::from_raw_name(raw_name);
 
                 if model_name.is_empty() || fw_version.is_empty() {
                     if let Some(dis) = find_gatt_service(&dev, dev_info_uuid) {
@@ -1358,90 +1373,70 @@ pub(crate) mod win_bt {
                     }
                 }
 
-                let mut battery_svc = None;
-                let mut battery_char = None;
-                let mut notify_token = None;
                 if let Some(bsvc) = find_gatt_service(&dev, bat_svc_uuid) {
                     if let Some(bch) = find_gatt_char(&bsvc, bat_lvl_uuid) {
                         if let Some(bytes) = read_gatt_bytes(&bch, BluetoothCacheMode::Uncached) {
                             if let Some(&lvl) = bytes.first() {
-                                let _ = tx.send((side, lvl));
+                                initial.push((side, lvl));
                             }
                         }
-                        let tx_cb = tx.clone();
-                        let handler = TypedEventHandler::<
-                            GattCharacteristic,
-                            GattValueChangedEventArgs,
-                        >::new(move |_sender, args| {
-                            if let Some(args) = args.as_ref() {
-                                if let Ok(buf) = args.CharacteristicValue() {
-                                    if let Ok(reader) = DataReader::FromBuffer(&buf) {
-                                        if reader.UnconsumedBufferLength().unwrap_or(0) >= 1 {
-                                            if let Ok(lvl) = reader.ReadByte() {
-                                                let _ = tx_cb.send((side, lvl));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(())
-                        });
-                        if let Ok(tok) = bch.ValueChanged(&handler) {
-                            let _ = bch
-                                .WriteClientCharacteristicConfigurationDescriptorAsync(
-                                    GattClientCharacteristicConfigurationDescriptorValue::Notify,
-                                )
-                                .and_then(|o| o.get());
-                            notify_token = Some(tok);
-                        }
-                        battery_char = Some(bch);
                     }
-                    battery_svc = Some(bsvc);
+                    let _ = bsvc.Close();
                 }
 
-                buds.push(BudMonitor {
-                    side,
-                    device: dev,
-                    battery_svc,
-                    battery_char,
-                    notify_token,
-                });
+                let _ = dev.Close();
             }
 
             Self {
                 buds,
                 model_name,
                 fw_version,
-                rx,
+                initial: std::sync::Mutex::new(initial),
             }
         }
 
         pub fn refresh_battery(&self) -> Vec<(BudSide, u8)> {
+            init_com_mta();
+            let Some(bat_svc_uuid) = parse_guid(UUID_GATT_BATTERY_SVC).ok() else {
+                return Vec::new();
+            };
+            let Some(bat_lvl_uuid) = parse_guid(UUID_GATT_BATTERY_LEVEL).ok() else {
+                return Vec::new();
+            };
             let mut readings = Vec::new();
-            for bud in &self.buds {
-                if let Some(ch) = &bud.battery_char {
-                    if let Some(bytes) = read_gatt_bytes(ch, BluetoothCacheMode::Uncached) {
-                        if let Some(&lvl) = bytes.first() {
-                            readings.push((bud.side, lvl));
+            for &(side, addr) in &self.buds {
+                let Ok(op) = BluetoothLEDevice::FromBluetoothAddressAsync(addr) else {
+                    continue;
+                };
+                let Ok(dev) = op.get() else { continue };
+                if dev.ConnectionStatus().ok() == Some(BluetoothConnectionStatus::Connected) {
+                    if let Some(bsvc) = find_gatt_service(&dev, bat_svc_uuid) {
+                        if let Some(bch) = find_gatt_char(&bsvc, bat_lvl_uuid) {
+                            if let Some(bytes) = read_gatt_bytes(&bch, BluetoothCacheMode::Uncached) {
+                                if let Some(&lvl) = bytes.first() {
+                                    readings.push((side, lvl));
+                                }
+                            }
                         }
+                        let _ = bsvc.Close();
                     }
                 }
+                let _ = dev.Close();
             }
             readings
         }
 
         pub fn poll_battery_events(&self) -> Vec<(BudSide, u8)> {
-            let mut out = Vec::new();
-            while let Ok(ev) = self.rx.try_recv() {
-                out.push(ev);
-            }
-            out
+            self.initial
+                .lock()
+                .map(|mut v| std::mem::take(&mut *v))
+                .unwrap_or_default()
         }
 
         pub fn any_connected(&self) -> bool {
-            self.buds.iter().any(|b| {
-                b.device.ConnectionStatus().ok() == Some(BluetoothConnectionStatus::Connected)
-            })
+            self.buds
+                .iter()
+                .any(|&(_, addr)| bud_connected_u64(addr) == Some(true))
         }
     }
 
@@ -1640,10 +1635,12 @@ pub struct WindowsBackend {
     window_cmd_rx: Receiver<WindowCommand>,
     prefs: DesktopPrefs,
     notice_prefs: sony_ui::NoticePrefs,
-    in_tray: bool,
+    in_tray: Arc<AtomicBool>,
     shortcut_errors: (Sender<String>, Receiver<String>),
     #[cfg(windows)]
     tray_icon: Option<tray_icon::TrayIcon>,
+    #[cfg(windows)]
+    tray_menu: Option<crate::TrayMenuItems>,
     last_tooltip: String,
 }
 
@@ -1653,8 +1650,11 @@ impl WindowsBackend {
         shared_egui_ctx: SharedEguiCtx,
         window_cmd_rx: Receiver<WindowCommand>,
         start_in_tray: bool,
+        in_tray: Arc<AtomicBool>,
         #[cfg(windows)] tray_icon: Option<tray_icon::TrayIcon>,
+        #[cfg(windows)] tray_menu: Option<crate::TrayMenuItems>,
     ) -> Self {
+        in_tray.store(start_in_tray, Ordering::SeqCst);
         let backend = Self {
             devices: Vec::new(),
             refreshing: false,
@@ -1675,10 +1675,12 @@ impl WindowsBackend {
             window_cmd_rx,
             prefs: prefs::load_prefs(),
             notice_prefs: prefs::load_notice_prefs(),
-            in_tray: start_in_tray,
+            in_tray,
             shortcut_errors: mpsc::channel(),
             #[cfg(windows)]
             tray_icon,
+            #[cfg(windows)]
+            tray_menu,
             last_tooltip: String::new(),
         };
         backend
@@ -1690,7 +1692,7 @@ impl WindowsBackend {
 
     fn set_active_tx(&mut self, tx: Option<Sender<WorkerCmd>>) {
         self.cmd_tx = tx.clone();
-        if self.in_tray {
+        if self.in_tray.load(Ordering::Relaxed) {
             self.sync_tray_keys();
         }
         if let Ok(mut guard) = self.shared_action_tx.lock() {
@@ -1701,7 +1703,11 @@ impl WindowsBackend {
     fn sync_tray_keys(&self) {
         #[cfg(windows)]
         if let Some(tx) = &self.cmd_tx {
-            let keys = if self.in_tray { self.prefs.shortcuts } else { Default::default() };
+            let keys = if self.in_tray.load(Ordering::Relaxed) {
+                self.prefs.shortcuts
+            } else {
+                Default::default()
+            };
             let _ = tx.send(WorkerCmd::TrayKeys(keys, self.shortcut_errors.0.clone()));
         }
     }
@@ -2149,7 +2155,7 @@ pub fn send_tray_nc_mode(tx_holder: &TrayActionSender, mode: NcAsmMode) {
 
 fn format_tray_tooltip(state: &DeviceState) -> String {
     if !state.connected {
-        return "Sony Light (연결되지 않음)".to_string();
+        return tr("Sony Light (연결되지 않음)", "Sony Light (Not connected)").to_string();
     }
     let name = if state.model_name.is_empty() {
         "Sony Light"
@@ -2175,20 +2181,20 @@ fn format_tray_tooltip(state: &DeviceState) -> String {
     }
     if let Some(c) = state.battery.case {
         if c.is_valid() {
-            bat.push(format!("케이스 {}%", c.level));
+            bat.push(format!("{} {}%", tr("케이스", "Case"), c.level));
         }
     }
     if !bat.is_empty() {
         parts.push(bat.join(" "));
     }
     if state.le_audio_bridge {
-        parts.push("LE 오디오".to_string());
+        parts.push(tr("LE 오디오", "LE Audio").to_string());
     }
     if state.nc_asm.supported {
         let m = match state.nc_asm.mode {
             NcAsmMode::NoiseCancelling => "ANC",
-            NcAsmMode::AmbientSound => "주변 사운드",
-            NcAsmMode::Off => "끄기",
+            NcAsmMode::AmbientSound => tr("주변 사운드", "Ambient"),
+            NcAsmMode::Off => tr("끄기", "Off"),
         };
         parts.push(m.to_string());
     }
@@ -2199,11 +2205,11 @@ fn format_tray_tooltip(state: &DeviceState) -> String {
         .find(|d| d.connected && d.is_playback_device)
     {
         let status = if mp.hardware_locked() {
-            "재생 잠금"
+            tr("재생 잠금", "Locked")
         } else if mp.locked_playback_mac.as_deref() == Some(active.mac.as_str()) {
-            "잠금 확인 중"
+            tr("잠금 확인 중", "Checking lock")
         } else {
-            "재생 중"
+            tr("재생 중", "Playing")
         };
         parts.push(format!("{} {status}", active.name));
     }
@@ -2402,7 +2408,10 @@ fn switch_xm4_to_classic_transport(cmd_rx: &Receiver<WorkerCmd>) -> Result<bool,
         }
         if !drained {
             crate::route_log::record("classic stopped: LE links did not drain");
-            return Err("Windows에서 XM4 LE 연결 해제를 확인하지 못해 일반 연결을 중단했습니다.".into());
+            return Err(tr(
+                "Windows에서 XM4 LE 연결 해제를 확인하지 못해 일반 연결을 중단했습니다.",
+                "Stopped switching to Classic because Windows did not confirm XM4 LE disconnect.",
+            ).into());
         }
     }
     if !crate::win_audio::has_classic_audio_endpoint("WF-1000XM4") {
@@ -2468,6 +2477,155 @@ fn prepare_xm4_for_le_audio_win(
 }
 
 #[cfg(windows)]
+fn try_fast_xm4_classic_to_le_win(
+    mac: &str,
+    buds: &[(String, String)],
+    cmd_rx: &Receiver<WorkerCmd>,
+) -> Option<bool> {
+    // Verified live: when both buds are already bonded and Phone holds LE Audio,
+    // briefly paging Classic pulls XM4 off Phone LE Audio, then disconnecting Classic ACL
+    // makes XM4 advertise LE Audio so Windows grabs both buds in ~3-5s without needing
+    // a full Classic MDR handshake. Works both with Classic A2DP enabled (KS) and with
+    // Classic A2DP/HFP/AVRCP disabled (direct on-demand RFCOMM ACL pull).
+    let started = Instant::now();
+    crate::route_log::record("lc3 fast_pull begin");
+    let used_ks_classic = match crate::win_audio::ks_bt_audio_control("WF-1000XM4", false, true) {
+        Ok(_) => {
+            let mut classic_up = false;
+            for _ in 0..16 {
+                if !wait_cancelable(cmd_rx, Duration::from_millis(300)) {
+                    return None;
+                }
+                if crate::win_audio::has_classic_audio_endpoint("WF-1000XM4") {
+                    classic_up = true;
+                    break;
+                }
+            }
+            if !classic_up {
+                crate::route_log::record(&format!(
+                    "lc3 fast_pull classic_timeout ms={}",
+                    started.elapsed().as_millis()
+                ));
+                return Some(false);
+            }
+            crate::route_log::record(&format!(
+                "lc3 fast_pull classic_up ms={}",
+                started.elapsed().as_millis()
+            ));
+            true
+        }
+        Err(e) => {
+            // Classic A2DP endpoint is disabled or absent: page Classic directly on-demand
+            // via cached RFCOMM v2 channel so no always-on Classic audio driver is needed.
+            crate::route_log::record(&format!(
+                "lc3 fast_pull classic_ks_skip ms={} err={e}",
+                started.elapsed().as_millis()
+            ));
+            let pull_res = win_bt::RfcommSocket::pull_classic_acl(mac, 6);
+            let acl_up = pull_res.is_ok() || win_bt::is_classic_connected(mac);
+            let pull_status = if pull_res.is_ok() { "ok" } else { "err" };
+            crate::route_log::record(&format!(
+                "lc3 fast_pull rfcomm_acl ms={} sock={pull_status} acl_up={acl_up}",
+                started.elapsed().as_millis()
+            ));
+            if !acl_up {
+                return Some(false);
+            }
+            // Hold briefly (~250ms) so XM4 finishes tearing down both R & L Phone LE links.
+            let ok = wait_cancelable(cmd_rx, Duration::from_millis(250));
+            drop(pull_res);
+            if !ok {
+                return None;
+            }
+            false
+        }
+    };
+    if used_ks_classic {
+        if !wait_cancelable(cmd_rx, Duration::from_millis(300)) {
+            return None;
+        }
+        if let Err(e) = crate::win_audio::ks_bt_audio_control("WF-1000XM4", false, false) {
+            crate::route_log::record(&format!(
+                "lc3 fast_pull classic_disc_err ms={} err={e}",
+                started.elapsed().as_millis()
+            ));
+        }
+        for _ in 0..10 {
+            if !wait_cancelable(cmd_rx, Duration::from_millis(150)) {
+                return None;
+            }
+            if !crate::win_audio::has_classic_audio_endpoint("WF-1000XM4")
+                && !win_bt::is_classic_connected(mac)
+            {
+                break;
+            }
+        }
+    }
+    if win_bt::is_classic_connected(mac) {
+        if let Err(e) = win_bt::disconnect_classic_acl(mac) {
+            crate::route_log::record(&format!(
+                "lc3 fast_pull classic_acl_disc_err ms={} err={e}",
+                started.elapsed().as_millis()
+            ));
+        }
+        for _ in 0..10 {
+            if !wait_cancelable(cmd_rx, Duration::from_millis(150)) {
+                return None;
+            }
+            if !win_bt::is_classic_connected(mac) {
+                break;
+            }
+        }
+    }
+    if !wait_cancelable(cmd_rx, Duration::from_millis(250)) {
+        return None;
+    }
+    if let Err(e) = crate::win_audio::ks_bt_audio_control("WF-1000XM4", true, true) {
+        crate::route_log::record(&format!(
+            "lc3 fast_pull le_ks_err ms={} err={e}",
+            started.elapsed().as_millis()
+        ));
+        return Some(false);
+    }
+    let mut partial_ticks: u8 = 0;
+    let mut restored_once = false;
+    for tick in 0..28 {
+        if !wait_cancelable(cmd_rx, Duration::from_millis(250)) {
+            return None;
+        }
+        let all = win_bt::are_all_buds_connected(buds);
+        if all && crate::win_audio::has_le_audio_endpoint("WF-1000XM4") {
+            crate::route_log::record(&format!(
+                "lc3 fast_pull ok ms={}",
+                started.elapsed().as_millis()
+            ));
+            return Some(true);
+        }
+        // Split-brain during fast_pull (e.g. PC grabbed L while Phone's accept-list
+        // snatched R back): actively pull the missing bud once instead of sitting idle
+        // until the 7s timeout forces a slow classic_mdr fallback.
+        if !all && win_bt::any_bud_connected(buds) {
+            partial_ticks = partial_ticks.saturating_add(1);
+            if partial_ticks >= 6 && !restored_once {
+                restored_once = true;
+                crate::route_log::record(&format!(
+                    "lc3 fast_pull split_brain_restore tick={tick} ms={}",
+                    started.elapsed().as_millis()
+                ));
+                let _ = win_bt::restore_le_audio_buds(buds);
+            }
+        } else {
+            partial_ticks = 0;
+        }
+    }
+    crate::route_log::record(&format!(
+        "lc3 fast_pull le_timeout ms={}",
+        started.elapsed().as_millis()
+    ));
+    Some(false)
+}
+
+#[cfg(windows)]
 fn open_xm4_classic_session_win(
     classic_mac: &str,
     device_name: &str,
@@ -2477,15 +2635,28 @@ fn open_xm4_classic_session_win(
         if attempt > 0 && !wait_cancelable(cmd_rx, Duration::from_millis(1900)) {
             return Ok(None);
         }
+        let attempt_started = Instant::now();
         match open_live_rfcomm_session(classic_mac, device_name) {
             Ok((sock, s))
                 if s.state.protocol != ProtocolVersion::Unknown
                     && s.state.le_audio.is_some()
                     && s.state.battery.has_live_pair() =>
             {
+                crate::route_log::record(&format!(
+                    "lc3 classic_mdr attempt={attempt} ok ms={} le_audio={:?}",
+                    attempt_started.elapsed().as_millis(),
+                    s.state.le_audio
+                ));
                 return Ok(Some((sock, s)));
             }
             Ok((sock, s)) => {
+                crate::route_log::record(&format!(
+                    "lc3 classic_mdr attempt={attempt} incomplete ms={} proto={:?} le_audio={:?} stereo={}",
+                    attempt_started.elapsed().as_millis(),
+                    s.state.protocol,
+                    s.state.le_audio,
+                    s.state.battery.has_live_pair()
+                ));
                 log::warn!(
                     "XM4 mode handshake {attempt}: proto={:?} le={:?} stereo={}",
                     s.state.protocol,
@@ -2495,12 +2666,19 @@ fn open_xm4_classic_session_win(
                 drop(sock);
             }
             Err(e) => {
+                crate::route_log::record(&format!(
+                    "lc3 classic_mdr attempt={attempt} err ms={} err={e}",
+                    attempt_started.elapsed().as_millis()
+                ));
                 log::warn!("XM4 mode handshake {attempt} failed: {e}");
             }
         }
     }
     Err(
-        "양쪽 이어버드를 확인하지 못했습니다. 다른 기기의 연결을 잠시 끊고 다시 시도하세요."
+        tr(
+            "양쪽 이어버드를 확인하지 못했습니다. 다른 기기의 연결을 잠시 끊고 다시 시도하세요.",
+            "Could not verify both earbuds. Temporarily disconnect other devices and retry.",
+        )
             .to_string(),
     )
 }
@@ -2539,10 +2717,20 @@ fn start_xm4_le_pairing_win(
     sock: &win_bt::RfcommSocket,
     mut session: MdrSession,
     cmd_rx: &Receiver<WorkerCmd>,
+    reason: &str,
 ) -> Result<Option<()>, String> {
+    let started = Instant::now();
+    crate::route_log::record(&format!("lc3 pairing_mode begin reason={reason}"));
     let packets = session.apply_action(DeviceAction::StartLeAudioPairing);
     if session.state.le_audio_pending != Some(true) {
-        return Err("이어버드에서 LE 오디오 페어링 모드를 시작할 수 없습니다.".into());
+        crate::route_log::record(&format!(
+            "lc3 pairing_mode end reason={reason} ms={} result=unavailable",
+            started.elapsed().as_millis()
+        ));
+        return Err(tr(
+            "이어버드에서 LE 오디오 페어링 모드를 시작할 수 없습니다.",
+            "Cannot start LE Audio pairing mode on earbuds.",
+        ).into());
     }
     for packet in packets {
         sock.send_all(&packet)?;
@@ -2551,31 +2739,62 @@ fn start_xm4_le_pairing_win(
     let mut confirmed_at: Option<Instant> = None;
     while start.elapsed() < Duration::from_secs(12) {
         match cmd_rx.try_recv() {
-            Ok(WorkerCmd::Disconnect) | Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+            Ok(WorkerCmd::Disconnect) | Err(mpsc::TryRecvError::Disconnected) => {
+                crate::route_log::record(&format!(
+                    "lc3 pairing_mode end reason={reason} ms={} result=canceled",
+                    started.elapsed().as_millis()
+                ));
+                return Ok(None);
+            }
             _ => {}
         }
         let replies = match sock.recv_bytes(40) {
             Ok(Some(bytes)) => session.on_bytes_received(&bytes),
             Ok(None) => session.poll_timeout(),
             // Expected Classic RFCOMM disconnect ~1s after 4D 00 00.
-            Err(_) => return Ok(Some(())),
+            Err(_) => {
+                crate::route_log::record(&format!(
+                    "lc3 pairing_mode end reason={reason} ms={} result=rfcomm_drop",
+                    started.elapsed().as_millis()
+                ));
+                return Ok(Some(()));
+            }
         };
         for packet in replies {
             if sock.send_all(&packet).is_err() {
+                crate::route_log::record(&format!(
+                    "lc3 pairing_mode end reason={reason} ms={} result=write_closed",
+                    started.elapsed().as_millis()
+                ));
                 return Ok(Some(()));
             }
         }
         if session.state.le_audio_pending.is_none() && !session.state.le_audio_failed {
             let done_at = *confirmed_at.get_or_insert_with(Instant::now);
             if done_at.elapsed() >= Duration::from_secs(3) {
+                crate::route_log::record(&format!(
+                    "lc3 pairing_mode end reason={reason} ms={} result=confirmed_wait_done",
+                    started.elapsed().as_millis()
+                ));
                 return Ok(Some(()));
             }
         }
     }
     if confirmed_at.is_some() {
+        crate::route_log::record(&format!(
+            "lc3 pairing_mode end reason={reason} ms={} result=confirmed_timeout",
+            started.elapsed().as_millis()
+        ));
         return Ok(Some(()));
     }
-    Err("이어버드가 LE 오디오 페어링 모드로 전환되지 않았습니다.".into())
+    crate::route_log::record(&format!(
+        "lc3 pairing_mode end reason={reason} ms={} result=failed",
+        started.elapsed().as_millis()
+    ));
+    Err(tr(
+        "이어버드가 LE 오디오 페어링 모드로 전환되지 않았습니다.",
+        "Earbuds did not enter LE Audio pairing mode.",
+    ).into())
 }
 
 #[cfg(windows)]
@@ -2590,11 +2809,17 @@ fn set_xm4_mode_on_session_win(
         return Ok(Some(false));
     }
     if !session.state.le_audio_changeable {
-        return Err("LE 오디오 설정을 확인하지 못했습니다. 양쪽 이어버드를 착용해 주세요.".into());
+        return Err(tr(
+            "LE 오디오 설정을 확인하지 못했습니다. 양쪽 이어버드를 착용해 주세요.",
+            "Could not verify LE Audio setting. Please wear both earbuds.",
+        ).into());
     }
     let packets = session.apply_action(DeviceAction::SetLeAudio(le));
     if session.state.le_audio_pending != Some(le) {
-        return Err("이어버드에서 LE 오디오 변경을 시작할 수 없습니다.".into());
+        return Err(tr(
+            "이어버드에서 LE 오디오 변경을 시작할 수 없습니다.",
+            "Cannot start LE Audio mode change on earbuds.",
+        ).into());
     }
     for packet in packets {
         sock.send_all(&packet)?;
@@ -2622,10 +2847,10 @@ fn set_xm4_mode_on_session_win(
             if session.state.le_audio == Some(le) && !session.state.le_audio_failed {
                 return Ok(Some(false));
             }
-            return Err("LE 오디오 설정 변경이 거부되었습니다.".into());
+            return Err(tr("LE 오디오 설정 변경이 거부되었습니다.", "LE Audio setting change was rejected.").into());
         }
     }
-    Err("LE 오디오 설정 변경 응답 시간이 초과되었습니다.".into())
+    Err(tr("LE 오디오 설정 변경 응답 시간이 초과되었습니다.", "Timed out waiting for LE Audio setting change.").into())
 }
 
 /// Toggle XM4 firmware LE Audio mode (`48 0C`) and handle confirmation alerts.
@@ -2669,7 +2894,7 @@ fn sync_live_state_view(session_state: &DeviceState, display_name: &str, target:
     next.le_audio_changeable = true;
     next.le_audio_pending = None;
     next.le_audio_failed = false;
-    next.status_message = "LE 오디오 실시간 제어 중".to_string();
+    next.status_message = tr("LE 오디오 실시간 제어 중", "LE Audio live control").to_string();
     *target = next;
 }
 
@@ -2772,7 +2997,10 @@ fn run_le_audio_bridge_session(
 
     if !win_bt::any_bud_connected(&target.lea_buds)
         || !crate::win_audio::has_le_audio_endpoint(&device_name) {
-        evt_tx.disconnect(Some("LE 오디오 출력 장치를 확인하지 못했습니다.".into()));
+        evt_tx.disconnect(Some(tr(
+            "LE 오디오 출력 장치를 확인하지 못했습니다.",
+            "Could not find the LE Audio output device.",
+        ).into()));
         return;
     }
     let mut monitor: Option<win_bt::BleLeAudioMonitor> = None;
@@ -2825,6 +3053,7 @@ fn run_le_audio_bridge_session(
     let mut deferred = std::collections::VecDeque::new();
     let mut run_burst_now = false;
     let mut last_liveness = Instant::now();
+    let mut last_battery_poll = Instant::now();
     let mut missed_liveness: u8 = 0;
 
     loop {
@@ -2835,12 +3064,25 @@ fn run_le_audio_bridge_session(
                 Some(mon) => mon.any_connected(),
                 None => win_bt::any_bud_connected(&target.lea_buds),
             };
-            if connected && crate::win_audio::has_le_audio_endpoint(&device_name) {
+            let has_ep = crate::win_audio::has_le_audio_endpoint(&device_name);
+            if connected && has_ep {
                 missed_liveness = 0;
+                if last_battery_poll.elapsed() >= Duration::from_secs(60) {
+                    last_battery_poll = Instant::now();
+                    if let Some(mon) = &monitor {
+                        let fresh = mon.refresh_battery();
+                        if apply_ble_battery(&mut state, &fresh) {
+                            evt_tx.publish(&state);
+                        }
+                    }
+                }
             } else {
                 missed_liveness += 1;
                 if missed_liveness >= 2 {
-                    crate::route_log::record(&format!("bridge lost le_link={connected} mdr={}", live_conn.is_some()));
+                    crate::route_log::record(&format!(
+                        "bridge lost le_link={connected} endpoint={has_ep} mdr={}",
+                        live_conn.is_some()
+                    ));
                     evt_tx.disconnect(None);
                     return;
                 }
@@ -3053,7 +3295,7 @@ fn run_le_audio_bridge_session(
             let intends_exit = batch.iter().any(le_bridge::action_exits_le_audio);
 
             state.le_audio_syncing = true;
-            state.status_message = "설정 적용 중...".to_string();
+            state.status_message = tr("설정 적용 중...", "Applying settings...").to_string();
             evt_tx.publish(&state);
 
             // Release passive BLE GATT sessions before opening Classic RFCOMM.
@@ -3072,7 +3314,11 @@ fn run_le_audio_bridge_session(
             // A failed burst may be a handoff; it is not authority to page the buds.
             if let Err(error) = burst_res {
                 crate::route_log::record("bridge transaction failed: yield without reconnect");
-                evt_tx.disconnect(Some(format!("LE 오디오 설정 적용 실패: {error}")));
+                evt_tx.disconnect(Some(if is_ko() {
+                    format!("LE 오디오 설정 적용 실패: {error}")
+                } else {
+                    format!("Failed to apply LE Audio settings: {error}")
+                }));
                 return;
             }
             // A disconnect may have arrived while RFCOMM was blocking. Keep
@@ -3093,7 +3339,10 @@ fn run_le_audio_bridge_session(
             }
             let new_mon = win_bt::BleLeAudioMonitor::open(&target.lea_buds);
             if !new_mon.any_connected() || !crate::win_audio::has_le_audio_endpoint(&device_name) {
-                evt_tx.disconnect(Some("설정을 적용했지만 Windows LE 오디오 출력을 확인하지 못했습니다.".into()));
+                evt_tx.disconnect(Some(tr(
+                    "설정을 적용했지만 Windows LE 오디오 출력을 확인하지 못했습니다.",
+                    "Settings applied, but Windows LE Audio output was not confirmed.",
+                ).into()));
                 return;
             }
             let fresh_bat = new_mon.poll_battery_events();
@@ -3109,7 +3358,7 @@ fn run_le_audio_bridge_session(
             state.le_audio_changeable = true;
             state.le_audio_pending = None;
             state.le_audio_failed = false;
-            state.status_message = "LE 오디오 제어 모드".to_string();
+            state.status_message = tr("LE 오디오 제어 모드", "LE Audio control mode").to_string();
             apply_ble_battery(&mut state, &fresh_bat);
             evt_tx.publish(&state);
 
@@ -3173,6 +3422,7 @@ impl WindowsBackend {
         if candidates.is_empty() {return;}
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (events, receiver) = sony_ui::DeviceSender::channel(self.ui_context());
+        let events = events.with_suppressed(self.in_tray.clone());
         self.cmd_tx = Some(cmd_tx);
         self.evt_rx = Some(receiver);
         thread::spawn(move || {
@@ -3212,7 +3462,8 @@ impl WindowsBackend {
         self.last_error = None;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
-        let (mut evt_tx, evt_rx) = sony_ui::DeviceSender::channel(self.ui_context());
+        let (evt_tx, evt_rx) = sony_ui::DeviceSender::channel(self.ui_context());
+        let mut evt_tx = evt_tx.with_suppressed(self.in_tray.clone());
         self.set_active_tx(Some(cmd_tx));
         self.evt_rx = Some(evt_rx);
 
@@ -3266,7 +3517,10 @@ impl WindowsBackend {
                     }
                     if !verified {
                         evt_tx.disconnect(Some(
-                            "양쪽의 일반 연결을 확인하지 못했습니다. 다른 기기의 XM4 연결을 잠시 끊어 주세요."
+                            tr(
+                                "양쪽의 일반 연결을 확인하지 못했습니다. 다른 기기의 XM4 연결을 잠시 끊어 주세요.",
+                                "Could not verify Classic connection on both earbuds. Temporarily disconnect XM4 from other devices.",
+                            )
                                 .into(),
                         ));
                         return;
@@ -3304,7 +3558,7 @@ impl WindowsBackend {
                                 return;
                             }
                         };
-                    let res = start_xm4_le_pairing_win(&sock, session, &cmd_rx);
+                    let res = start_xm4_le_pairing_win(&sock, session, &cmd_rx, "explicit_le_pairing");
                     drop(sock);
                     match res {
                         Ok(Some(())) | Ok(None) => evt_tx.disconnect(None),
@@ -3322,6 +3576,30 @@ impl WindowsBackend {
                         "lc3 pair={links:?} endpoint={has_ep} classic_audio={classic_audio} direct={le_first}"
                     ));
                     if !(links == PairState::Both && has_ep) && !le_first {
+                        if links == PairState::Down && !has_ep && !classic_audio && buds.len() == 2 {
+                            match try_fast_xm4_classic_to_le_win(&mac, &buds, &cmd_rx) {
+                                None => {
+                                    evt_tx.disconnect(None);
+                                    return;
+                                }
+                                Some(true) => {
+                                    if let Err(e) = crate::win_audio::restore_le_audio_default_endpoint("WF-1000XM4") {
+                                        crate::route_log::record("lc3 fast_pull select default failed");
+                                        evt_tx.disconnect(Some(e));
+                                        return;
+                                    }
+                                    crate::route_log::record("lc3 selected both links and active endpoint");
+                                    let target = win_bt::LeBridgeTarget {
+                                        classic_mac: mac,
+                                        classic_already_connected: false,
+                                        lea_buds: buds,
+                                    };
+                                    run_le_audio_bridge_session(target, name, cmd_rx, evt_tx);
+                                    return;
+                                }
+                                Some(false) => {}
+                            }
+                        }
                         // Open Classic MDR to verify live R/L LE MACs, disable DSEE/Multipoint,
                         // and either enable LE Audio or enter LE Audio pairing + auto-pair.
                         let mdr_started = Instant::now();
@@ -3374,7 +3652,7 @@ impl WindowsBackend {
                                 }
                             };
                         if needs_pair {
-                            let pair_res = start_xm4_le_pairing_win(&sock, session, &cmd_rx);
+                            let pair_res = start_xm4_le_pairing_win(&sock, session, &cmd_rx, "setup_missing_bond");
                             drop(sock);
                             match pair_res {
                                 Ok(Some(())) => {}
@@ -3430,9 +3708,7 @@ impl WindowsBackend {
                             }
                         }
                     }
-                    if crate::win_audio::has_classic_audio_endpoint("WF-1000XM4")
-                        || win_bt::is_classic_connected(&mac)
-                    {
+                    if crate::win_audio::has_classic_audio_endpoint("WF-1000XM4") {
                         let ks_res =
                             crate::win_audio::ks_bt_audio_control("WF-1000XM4", false, false);
                         log::info!("XM4 Lc3 KS disconnect Classic -> {ks_res:?}");
@@ -3449,13 +3725,22 @@ impl WindowsBackend {
                                 break;
                             }
                         }
-                        if win_bt::is_classic_connected(&mac) {
-                            let res = win_bt::disconnect_classic_acl(&mac);
-                            log::info!("XM4 Lc3 disconnect_classic_acl({mac}) -> {res:?}");
-                            if !wait_cancelable(&cmd_rx, Duration::from_millis(250)) {
+                    }
+                    if win_bt::is_classic_connected(&mac) {
+                        let res = win_bt::disconnect_classic_acl(&mac);
+                        log::info!("XM4 Lc3 disconnect_classic_acl({mac}) -> {res:?}");
+                        for _ in 0..10 {
+                            if !wait_cancelable(&cmd_rx, Duration::from_millis(150)) {
                                 evt_tx.disconnect(None);
                                 return;
                             }
+                            if !win_bt::is_classic_connected(&mac) {
+                                break;
+                            }
+                        }
+                        if !wait_cancelable(&cmd_rx, Duration::from_millis(250)) {
+                            evt_tx.disconnect(None);
+                            return;
                         }
                     }
                     // KS controls the render endpoint. If it already appears
@@ -3517,10 +3802,22 @@ impl WindowsBackend {
                     let endpoint = crate::win_audio::has_le_audio_endpoint("WF-1000XM4");
                     crate::route_log::record(&format!("lc3 failed pair={links:?} endpoint={endpoint}"));
                     let message = match (links, endpoint) {
-                        (PairState::Both, false) => "양쪽 이어버드는 연결됐지만 Windows가 LE 오디오 출력을 만들지 못했습니다.",
-                        (PairState::Down, true) => "Windows에 XM4 출력만 남아 있고 양쪽 이어버드가 연결되지 않았습니다.",
-                        (PairState::Partial, _) => "한쪽 이어버드만 연결됐습니다. 양쪽 착용 상태를 확인해 주세요.",
-                        _ => "양쪽 LE 오디오 연결을 확인하지 못했습니다. 블루투스 설정에서 연결해 주세요.",
+                        (PairState::Both, false) => tr(
+                            "양쪽 이어버드는 연결됐지만 Windows가 LE 오디오 출력을 만들지 못했습니다.",
+                            "Both earbuds connected, but Windows did not create an LE Audio output.",
+                        ),
+                        (PairState::Down, true) => tr(
+                            "Windows에 XM4 출력만 남아 있고 양쪽 이어버드가 연결되지 않았습니다.",
+                            "Only the Windows XM4 output remains; both earbuds are disconnected.",
+                        ),
+                        (PairState::Partial, _) => tr(
+                            "한쪽 이어버드만 연결됐습니다. 양쪽 착용 상태를 확인해 주세요.",
+                            "Only one earbud is connected. Check that both earbuds are worn.",
+                        ),
+                        _ => tr(
+                            "양쪽 LE 오디오 연결을 확인하지 못했습니다. 블루투스 설정에서 연결해 주세요.",
+                            "Could not confirm both LE Audio links. Please connect in Bluetooth settings.",
+                        ),
                     };
                     evt_tx.disconnect(Some(message.into()));
                     return;
@@ -3705,7 +4002,7 @@ impl WindowsBackend {
                             && session.state.protocol == ProtocolVersion::Unknown
                             && session.link_unresponsive()
                         {
-                            Err("블루투스 초기 응답 시간 초과".to_string())
+                            Err(tr("블루투스 초기 응답 시간 초과", "Bluetooth initial handshake timed out").to_string())
                         } else {
                             received
                         };
@@ -3812,7 +4109,11 @@ impl WindowsBackend {
                                         }
                                     }
                                     break 'control Some(
-                                        "블루투스 응답이 끊어졌습니다. 다시 연결해 주세요.".to_string(),
+                                        tr(
+                                            "블루투스 응답이 끊어졌습니다. 다시 연결해 주세요.",
+                                            "Bluetooth connection timed out. Please reconnect.",
+                                        )
+                                        .to_string(),
                                     );
                                 }
                                 if !retries.is_empty()
@@ -3948,7 +4249,7 @@ impl WindowsBackend {
             {
                 let _ = (device, cmd_rx);
                 evt_tx.disconnect(Some(
-                    "Windows 전용 빌드입니다.".to_string(),
+                    tr("Windows 전용 빌드입니다.", "This build is for Windows only.").to_string(),
                 ));
             }
         });
@@ -3964,6 +4265,7 @@ impl SonyBackend for WindowsBackend {
         {
             self.refreshing = true;
             let (tx, rx) = sony_ui::UiSender::channel(self.ui_context());
+            let tx = tx.with_suppressed(self.in_tray.clone());
             self.refresh_rx = Some(rx);
             thread::spawn(move || {
                 let list = win_bt::list_all_devices();
@@ -4124,11 +4426,29 @@ impl SonyBackend for WindowsBackend {
         prefs::save_notice_prefs(next);
     }
 
+    fn update_language_pref(&mut self, pref: LanguagePref) {
+        sony_mdr_core::i18n::set_language_pref(pref);
+        prefs::save_language_pref(pref);
+        #[cfg(windows)]
+        {
+            if let Some(menu) = &self.tray_menu {
+                menu.refresh_labels();
+            }
+            let tip = format_tray_tooltip(&self.state);
+            if let Some(icon) = &self.tray_icon {
+                let _ = icon.set_tooltip(Some(&tip));
+            }
+            self.last_tooltip = tip;
+        }
+    }
+
     fn update_desktop_prefs(&mut self, next: DesktopPrefs) {
         match prefs::save_prefs(next) {
             Ok(()) => {
                 self.prefs = next;
-                if self.in_tray { self.sync_tray_keys(); }
+                if self.in_tray.load(Ordering::Relaxed) {
+                    self.sync_tray_keys();
+                }
             }
             Err(e) => {
                 self.last_error = Some(e);
@@ -4137,14 +4457,38 @@ impl SonyBackend for WindowsBackend {
     }
 
     fn set_in_tray(&mut self, hidden: bool) {
-        if self.in_tray != hidden {
-            self.in_tray = hidden;
+        if self.in_tray.swap(hidden, Ordering::SeqCst) != hidden {
             self.sync_tray_keys();
         }
     }
 
     fn is_backgrounded(&self) -> bool {
-        self.in_tray
+        self.in_tray.load(Ordering::Relaxed)
+    }
+
+    fn hide_window(&self) {
+        #[cfg(windows)]
+        {
+            let in_tray = self.in_tray.clone();
+            thread::spawn(move || {
+                // Wait briefly so eframe finishes returning EventResult::Wait and enters
+                // ControlFlow::Wait before Win32 hides the window.
+                thread::sleep(Duration::from_millis(35));
+                if !in_tray.load(Ordering::Relaxed) {
+                    return;
+                }
+                use windows::core::PCWSTR;
+                use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_HIDE};
+                let title: Vec<u16> = "Sony Light".encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                        if !hwnd.is_invalid() {
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn xm4_needs_pairing(&self) -> bool {

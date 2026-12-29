@@ -19,7 +19,7 @@ internal class RecoverySettings(private val host: MainActivity) {
     companion object {
         fun stateString(context: Context): String {
             val recovery = EarbudLinkReceiver.streams()
-                ?: return "0|0|0|0|0|||0|블루투스 권한 필요"
+                ?: return "0|0|0|0|0|||0|" + AppLocale.tr("블루투스 권한 필요", "Bluetooth permission required", context)
             val supported = if (recovery.supported()) 1 else 0
             val diag = if (recovery.hasDiagnostics()) 1 else 0
             val pair = recovery.pairAddresses()
@@ -41,23 +41,30 @@ internal class RecoverySettings(private val host: MainActivity) {
 
         fun manualReconnect(context: Context, mac: String, done: (String) -> Unit) {
             val recovery = EarbudLinkReceiver.streams()
-                ?: return done("ERR:블루투스 권한을 확인하세요.")
+                ?: return done("ERR:" + AppLocale.tr("블루투스 권한을 확인하세요.", "Check Bluetooth permission.", context))
+            if (mac.startsWith("pair|")) return recovery.manualPair(mac, done)
             recovery.manual(mac) { ok ->
-                done(if (ok) "OK:재연결을 요청했습니다." else "ERR:연결 상태와 기기 연동을 확인하세요.")
+                done(
+                    if (ok) "OK:" + AppLocale.tr("재연결을 요청했습니다.", "Reconnection requested.", context)
+                    else "ERR:" + AppLocale.tr("연결 상태와 기기 연동을 확인하세요.", "Check connection and device association.", context)
+                )
             }
         }
     }
 
     fun associateMissing(done: (String) -> Unit) {
         val recovery = EarbudLinkReceiver.streams()
-            ?: return done("ERR:블루투스 권한을 확인하세요.")
+            ?: return done("ERR:" + AppLocale.tr("블루투스 권한을 확인하세요.", "Check Bluetooth permission.", host))
         val pair = recovery.pairAddresses()
-            ?: return done("ERR:양쪽 이어버드를 연결하고 재생한 뒤 시도하세요.")
-        val needed = listOf("왼쪽" to pair.first, "오른쪽" to pair.second)
+            ?: return done("ERR:" + AppLocale.tr("양쪽 이어버드를 연결하고 재생한 뒤 시도하세요.", "Connect both earbuds and start playback first.", host))
+        val needed = listOf(
+            AppLocale.tr("왼쪽", "Left", host) to pair.first,
+            AppLocale.tr("오른쪽", "Right", host) to pair.second
+        )
             .filterNot { recovery.associated(it.second) }
-        if (needed.isEmpty()) return done("OK:양쪽 기기 연동이 완료되어 있습니다.")
+        if (needed.isEmpty()) return done("OK:" + AppLocale.tr("양쪽 기기 연동이 완료되어 있습니다.", "Both earbuds are already associated.", host))
         associate(needed, { err ->
-            done(if (err == null) "OK:기기 연동이 완료되었습니다." else "ERR:$err")
+            done(if (err == null) "OK:" + AppLocale.tr("기기 연동이 완료되었습니다.", "Device association complete.", host) else "ERR:$err")
         })
     }
 
@@ -66,19 +73,19 @@ internal class RecoverySettings(private val host: MainActivity) {
         done: (String?) -> Unit = {},
         cancelled: () -> Boolean = { false }
     ) {
-        if (host.isFinishing || host.isDestroyed || cancelled()) return done("연동이 중단되었습니다.")
+        if (host.isFinishing || host.isDestroyed || cancelled()) return done(AppLocale.tr("연동이 중단되었습니다.", "Association cancelled.", host))
         val (side, address) = remaining.firstOrNull() ?: return done(null)
         val cdm = host.getSystemService(CompanionDeviceManager::class.java)
-            ?: return done("이 기기에서는 기기 연동을 지원하지 않습니다.")
+            ?: return done(AppLocale.tr("이 기기에서는 기기 연동을 지원하지 않습니다.", "Device association is not supported on this device.", host))
         val request = AssociationRequest.Builder().setSingleDevice(true)
             .addDeviceFilter(BluetoothDeviceFilter.Builder().setAddress(address).build()).build()
         Log.i("SonyLightStream", "Requesting $side association")
         runCatching {
             cdm.associate(request, host.mainExecutor, object : CompanionDeviceManager.Callback() {
                 override fun onAssociationPending(intentSender: IntentSender) {
-                    if (host.isFinishing || host.isDestroyed || cancelled()) return done("연동이 중단되었습니다.")
+                    if (host.isFinishing || host.isDestroyed || cancelled()) return done(AppLocale.tr("연동이 중단되었습니다.", "Association cancelled.", host))
                     runCatching { host.startIntentSenderForResult(intentSender, 4201, null, 0, 0, 0) }
-                        .onFailure { done("안드로이드 승인 화면을 열 수 없습니다.") }
+                        .onFailure { done(AppLocale.tr("안드로이드 승인 화면을 열 수 없습니다.", "Could not open Android approval prompt.", host)) }
                 }
 
                 override fun onAssociationCreated(info: AssociationInfo) {
@@ -86,14 +93,22 @@ internal class RecoverySettings(private val host: MainActivity) {
                         Log.i("SonyLightStream", "$side association confirmed")
                         EarbudLinkReceiver.chargingChanged()
                         host.window.decorView.postDelayed({ associate(remaining.drop(1), done, cancelled) }, 700)
-                    } else done("이어버드 주소가 일치하지 않아 연동을 중단했습니다.")
+                    } else done(AppLocale.tr("이어버드 주소가 일치하지 않아 연동을 중단했습니다.", "Earbud address mismatch; association stopped.", host))
                 }
 
                 override fun onFailure(error: CharSequence?) {
                     Log.w("SonyLightStream", "$side association cancelled or unavailable")
-                    done("$side 연동이 취소되었거나 기기를 찾지 못했습니다.")
+                    done(
+                        if (AppLocale.isKorean(host)) "$side 연동이 취소되었거나 기기를 찾지 못했습니다."
+                        else "$side association was cancelled or device not found."
+                    )
                 }
             })
-        }.onFailure { done("$side 연동을 시작할 수 없습니다.") }
+        }.onFailure {
+            done(
+                if (AppLocale.isKorean(host)) "$side 연동을 시작할 수 없습니다."
+                else "Could not start $side association."
+            )
+        }
     }
 }

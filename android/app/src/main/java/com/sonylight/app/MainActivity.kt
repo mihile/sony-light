@@ -24,7 +24,7 @@ class MainActivity : NativeActivity() {
         @androidx.annotation.RequiresApi(33)
         fun approveRoute(missing: List<Pair<String, String>>): String? {
             if (missing.isEmpty()) return null
-            val host = current.get() ?: return "앱을 다시 열어 주세요."
+            val host = current.get() ?: return AppLocale.tr("앱을 다시 열어 주세요.", "Please reopen the app.")
             val result = java.util.concurrent.CompletableFuture<String?>()
             host.runOnUiThread {
                 RecoverySettings(host).associate(missing, { result.complete(it) }, { result.isDone })
@@ -33,7 +33,7 @@ class MainActivity : NativeActivity() {
                 result.get(120, java.util.concurrent.TimeUnit.SECONDS)
             } catch (_: Exception) {
                 result.cancel(false)
-                "기기 연동 시간이 초과되었습니다."
+                AppLocale.tr("기기 연동 시간이 초과되었습니다.", "Device association timed out.")
             }
         }
 
@@ -44,22 +44,26 @@ class MainActivity : NativeActivity() {
                 runCatching {
                     host.startActivity(android.content.Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS))
                 }.onFailure {
-                    Toast.makeText(host, "블루투스 설정을 직접 열어 주세요.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        host,
+                        AppLocale.tr("블루투스 설정을 직접 열어 주세요.", "Please open Bluetooth settings manually.", host),
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }
         }
 
         fun associateStreamRecovery(done: (String) -> Unit) {
-            val host = current.get() ?: return done("ERR:앱을 다시 열어 주세요.")
+            val host = current.get() ?: return done("ERR:" + AppLocale.tr("앱을 다시 열어 주세요.", "Please reopen the app."))
             host.runOnUiThread {
                 if (host.isFinishing || host.isDestroyed) {
-                    done("ERR:앱을 다시 열어 주세요.")
+                    done("ERR:" + AppLocale.tr("앱을 다시 열어 주세요.", "Please reopen the app.", host))
                     return@runOnUiThread
                 }
                 if (Build.VERSION.SDK_INT >= 33) {
                     RecoverySettings(host).associateMissing(done)
                 } else {
-                    done("ERR:Android 13 이상에서 지원합니다.")
+                    done("ERR:" + AppLocale.tr("Android 13 이상에서 지원합니다.", "Requires Android 13 or higher.", host))
                 }
             }
         }

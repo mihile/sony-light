@@ -22,9 +22,9 @@ pub enum ActiveTab {
 impl ActiveTab {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sound => "사운드",
-            Self::Connect => "연결",
-            Self::System => "시스템",
+            Self::Sound => tr("사운드", "Sound"),
+            Self::Connect => tr("연결", "Connect"),
+            Self::System => tr("시스템", "System"),
         }
     }
 }
@@ -48,7 +48,7 @@ pub fn draw_battery_strip(
 ) {
     let mut items: Vec<(&str, BatteryReading)> = Vec::new();
     if let Some(s) = state.battery.single {
-        items.push(("헤드폰", s));
+        items.push((tr("헤드폰", "Headset"), s));
     }
     if let Some(l) = state.battery.left {
         items.push(("L", l));
@@ -57,23 +57,29 @@ pub fn draw_battery_strip(
         items.push(("R", r));
     }
     if let Some(c) = state.battery.case {
-        items.push(("케이스", c));
+        items.push((tr("케이스", "Case"), c));
     }
 
     card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("배터리").size(12.0).color(TEXT_SECONDARY));
+            ui.label(RichText::new(tr("배터리", "Battery")).size(12.0).color(TEXT_SECONDARY));
             if state.battery_care.supported && state.battery_care.enabled {
                 let care_lbl = match state.battery_care.threshold_pct {
-                    Some(p) => format!("배터리 관리 {p}%"),
-                    None => "배터리 관리".to_string(),
+                    Some(p) => {
+                        if is_ko() {
+                            format!("배터리 관리 {p}%")
+                        } else {
+                            format!("Battery Care {p}%")
+                        }
+                    }
+                    None => tr("배터리 관리", "Battery Care").to_string(),
                 };
                 spec_tag(ui, &care_lbl);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if centered_button(
                     ui,
-                    "새로고침",
+                    tr("새로고침", "Refresh"),
                     Vec2::new(62.0, 23.0),
                     false,
                     SONY_BLUE,
@@ -84,7 +90,7 @@ pub fn draw_battery_strip(
                 .clicked()
                 {
                     actions.push(DeviceAction::RefreshBattery);
-                    *toast = Some("배터리 정보를 새로고침했습니다.".to_string());
+                    *toast = Some(tr("배터리 정보를 새로고침했습니다.", "Battery info refreshed.").to_string());
                 }
             });
         });
@@ -93,7 +99,7 @@ pub fn draw_battery_strip(
 
         if items.is_empty() {
             ui.label(
-                RichText::new("배터리 정보 불러오는 중...")
+                RichText::new(tr("배터리 정보 불러오는 중...", "Loading battery info..."))
                     .size(12.0)
                     .color(TEXT_MUTED),
             );
@@ -203,7 +209,10 @@ fn draw_le_lock_hint(ui: &mut Ui) {
                         ui.set_width(text_w);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("LE 오디오 연결 중에는 설정이 잠깁니다. 연결 탭에서 '일반 블루투스로 연결'을 눌러 변경하세요.")
+                                RichText::new(tr(
+                                    "LE 오디오 연결 중에는 설정이 잠깁니다. 연결 탭에서 '일반 블루투스로 연결'을 눌러 변경하세요.",
+                                    "Settings are locked during LE Audio. Switch to Classic Bluetooth in the Connect tab to edit.",
+                                ))
                                     .size(12.0)
                                     .color(TEXT_MUTED),
                             )
@@ -233,7 +242,7 @@ pub fn draw_sound_tab(
         ui,
         "sound_locked",
         le_audio_locked,
-        "일반 블루투스로 전환 후 변경하세요.",
+        tr("일반 블루투스로 전환 후 변경하세요.", "Switch to Classic Bluetooth to edit."),
         |ui| {
             draw_ncasm_card(ui, state, le_audio_locked, actions);
             if state.equalizer.supported || state.dsee_supported {
@@ -256,7 +265,7 @@ fn draw_eq_and_dsee_card(ui: &mut Ui, state: &DeviceState, actions: &mut Vec<Dev
             let eq = &state.equalizer;
             let mut cur_id = eq.preset_id;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("이퀄라이저").size(15.0).strong());
+                ui.label(RichText::new(tr("이퀄라이저", "Equalizer")).size(15.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let presets: Vec<EqPresetOption> = if eq.presets.is_empty() {
                         [
@@ -397,7 +406,10 @@ fn draw_eq_and_dsee_card(ui: &mut Ui, state: &DeviceState, actions: &mut Vec<Dev
                 toggle_caption(ui, |ui| {
                     ui.label(RichText::new("DSEE Extreme").size(13.5).strong());
                     ui.label(
-                        RichText::new("압축 음원의 고음역을 복원해 음질을 향상시킵니다.")
+                        RichText::new(tr(
+                            "압축 음원의 고음역을 복원해 음질을 향상시킵니다.",
+                            "Restores high-range sound lost in compressed audio.",
+                        ))
                             .size(11.5)
                             .color(TEXT_MUTED),
                     );
@@ -425,18 +437,18 @@ fn draw_ncasm_card(
 
     card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("주변 사운드 제어").size(15.0).strong());
+            ui.label(RichText::new(tr("주변 사운드 제어", "Ambient Sound Control")).size(15.0).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !le_audio_locked {
                     let status = match nc.apply_status {
-                        NcApplyStatus::Preview => "미리보기 · 현재 상태 미확인",
-                        NcApplyStatus::Queued => "적용 대기 중",
-                        NcApplyStatus::Applying => "적용 중…",
-                        NcApplyStatus::Unconfirmed => "적용 미확인 · 다시 시도",
+                        NcApplyStatus::Preview => tr("미리보기 · 현재 상태 미확인", "Preview · Unconfirmed"),
+                        NcApplyStatus::Queued => tr("적용 대기 중", "Queued"),
+                        NcApplyStatus::Applying => tr("적용 중…", "Applying…"),
+                        NcApplyStatus::Unconfirmed => tr("적용 미확인 · 다시 시도", "Unconfirmed · Retry"),
                         NcApplyStatus::Ready => match nc.mode {
-                            NcAsmMode::NoiseCancelling => "노이즈 캔슬링",
-                            NcAsmMode::AmbientSound => "주변 사운드",
-                            NcAsmMode::Off => "꺼짐",
+                            NcAsmMode::NoiseCancelling => tr("노이즈 캔슬링", "Noise Cancelling"),
+                            NcAsmMode::AmbientSound => tr("주변 사운드", "Ambient Sound"),
+                            NcAsmMode::Off => tr("꺼짐", "Off"),
                         },
                     };
                     let col = match nc.apply_status {
@@ -470,9 +482,9 @@ fn draw_ncasm_card(
                 ui.set_width(seg_w);
                 ui.columns(3, |cols| {
                     let modes = [
-                        (NcAsmMode::NoiseCancelling, "노이즈 캔슬링"),
-                        (NcAsmMode::AmbientSound, "주변 사운드"),
-                        (NcAsmMode::Off, "끄기"),
+                        (NcAsmMode::NoiseCancelling, tr("노이즈 캔슬링", "ANC")),
+                        (NcAsmMode::AmbientSound, tr("주변 사운드", "Ambient")),
+                        (NcAsmMode::Off, tr("끄기", "Off")),
                     ];
                     for (idx, (m, title)) in modes.into_iter().enumerate() {
                         let selected = next_mode == m;
@@ -509,7 +521,7 @@ fn draw_ncasm_card(
         reveal(ui, "ambient", nc.mode == NcAsmMode::AmbientSound, |ui| {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("주변 사운드 강도").size(13.5));
+                ui.label(RichText::new(tr("주변 사운드 강도", "Ambient Sound Level")).size(13.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{} / {}", next_level, nc.max_ambient_level))
@@ -595,9 +607,12 @@ fn draw_ncasm_card(
             // Focus on Voice row
             ui.horizontal(|ui| {
                 toggle_caption(ui, |ui| {
-                    ui.label(RichText::new("음성 집중").size(13.5));
+                    ui.label(RichText::new(tr("음성 집중", "Focus on Voice")).size(13.5));
                     ui.label(
-                        RichText::new("주변 소음을 줄이고 사람 목소리를 또렷하게 전달합니다.")
+                        RichText::new(tr(
+                            "주변 소음을 줄이고 사람 목소리를 또렷하게 전달합니다.",
+                            "Suppresses noise to capture human voices clearly.",
+                        ))
                             .size(11.5)
                             .color(TEXT_MUTED),
                     );
@@ -616,11 +631,12 @@ fn draw_ncasm_card(
 
                 ui.horizontal(|ui| {
                     toggle_caption(ui, |ui| {
-                        ui.label(RichText::new("자동 주변 사운드").size(13.5));
+                        ui.label(RichText::new(tr("자동 주변 사운드", "Auto Ambient Sound")).size(13.5));
                         ui.label(
-                            RichText::new(
+                            RichText::new(tr(
                                 "주변 소음에 따라 외부 소리 유입 강도를 자동 조절합니다.",
-                            )
+                                "Automatically adjusts ambient level based on surroundings.",
+                            ))
                             .size(11.5)
                             .color(TEXT_MUTED),
                         );
@@ -675,7 +691,7 @@ fn draw_ncasm_card(
                 hairline(ui);
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("바람 소리 감소").size(13.5));
+                    ui.label(RichText::new(tr("바람 소리 감소", "Wind Noise Reduction")).size(13.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if toggle_switch(ui, &mut next_wind).changed() {
                             changed = true;
@@ -709,7 +725,10 @@ fn draw_speak_to_chat_card(ui: &mut Ui, state: &DeviceState, actions: &mut Vec<D
             toggle_caption(ui, |ui| {
                 ui.label(RichText::new("Speak-to-Chat").size(15.0).strong());
                 ui.label(
-                    RichText::new("말을 시작하면 음악을 일시정지하고 주변 소리를 들려줍니다.")
+                    RichText::new(tr(
+                        "말을 시작하면 음악을 일시정지하고 주변 소리를 들려줍니다.",
+                        "Pauses music and lets in ambient sound when you speak.",
+                    ))
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
@@ -732,7 +751,7 @@ fn draw_speak_to_chat_card(ui: &mut Ui, state: &DeviceState, actions: &mut Vec<D
             let mut cfg_changed = false;
 
             ui.label(
-                RichText::new("음성 감지 감도")
+                RichText::new(tr("음성 감지 감도", "Voice Detection Sensitivity"))
                     .size(12.0)
                     .color(TEXT_SECONDARY),
             );
@@ -768,17 +787,17 @@ fn draw_speak_to_chat_card(ui: &mut Ui, state: &DeviceState, actions: &mut Vec<D
 
             ui.add_space(10.0);
             ui.label(
-                RichText::new("대화 종료 후 복귀 시간")
+                RichText::new(tr("대화 종료 후 복귀 시간", "Time to Close Mode"))
                     .size(12.0)
                     .color(TEXT_SECONDARY),
             );
             ui.add_space(5.0);
             ui.columns(4, |cols| {
                 for (i, (t, lbl)) in [
-                    (SpeakToChatTimeout::Fast, "5초"),
-                    (SpeakToChatTimeout::Mid, "15초"),
-                    (SpeakToChatTimeout::Slow, "30초"),
-                    (SpeakToChatTimeout::None, "안 함"),
+                    (SpeakToChatTimeout::Fast, tr("5초", "5s")),
+                    (SpeakToChatTimeout::Mid, tr("15초", "15s")),
+                    (SpeakToChatTimeout::Slow, tr("30초", "30s")),
+                    (SpeakToChatTimeout::None, tr("안 함", "Off")),
                 ]
                 .into_iter()
                 .enumerate()
@@ -806,7 +825,7 @@ fn draw_speak_to_chat_card(ui: &mut Ui, state: &DeviceState, actions: &mut Vec<D
             if !stc.is_type2 {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("대화 중 음성 집중").size(13.0));
+                    ui.label(RichText::new(tr("대화 중 음성 집중", "Focus on Voice in Chat")).size(13.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if toggle_switch(ui, &mut voice_focus).changed() {
                             cfg_changed = true;
@@ -882,10 +901,13 @@ pub fn draw_connect_tab(
     let speaker_route = speaker_route && is_xm6;
     if speaker_route {
         card(ui, |ui| {
-            ui.label(RichText::new("현재 출력 · 휴대폰 스피커").strong().color(SONY_AMBER));
-            ui.label(RichText::new("XM6로 소리가 안 나오면 블루투스 설정에서 XM6의 오디오를 켠 뒤 LE 오디오를 다시 켜세요. 재생이 잠시 멈출 수 있습니다.").size(12.0));
+            ui.label(RichText::new(tr("현재 출력 · 휴대폰 스피커", "Output · Phone Speaker")).strong().color(SONY_AMBER));
+            ui.label(RichText::new(tr(
+                "XM6로 소리가 안 나오면 블루투스 설정에서 XM6의 오디오를 켠 뒤 LE 오디오를 다시 켜세요. 재생이 잠시 멈출 수 있습니다.",
+                "If audio doesn't play on XM6, enable XM6 audio in Bluetooth settings, then re-enable LE Audio. Playback may pause briefly.",
+            )).size(12.0));
             ui.add_space(6.0);
-            if gold_button(ui, "블루투스 설정 열기", ui.available_width()) {
+            if gold_button(ui, tr("블루투스 설정 열기", "Open Bluetooth Settings"), ui.available_width()) {
                 *open_xm6_settings = true;
             }
         });
@@ -895,12 +917,18 @@ pub fn draw_connect_tab(
         let codec = state.audio_codec.split_whitespace().next();
         if xm6_show_pairing_tip(state) {
             card(ui, |ui| {
-                ui.label(RichText::new("LE 오디오 페어링 팁").size(12.5).strong().color(TEXT_SECONDARY));
+                ui.label(RichText::new(tr("LE 오디오 페어링 팁", "LE Audio Pairing Tip")).size(12.5).strong().color(TEXT_SECONDARY));
                 ui.add_space(3.0);
                 let tip = if cfg!(target_os = "android") {
-                    "페어링 모드를 켠 뒤 Fast Pair로 연결하면 LE 오디오(LC3)가 활성화됩니다. 기존 페어링을 삭제 후 진행해 주세요."
+                    tr(
+                        "페어링 모드를 켠 뒤 Fast Pair로 연결하면 LE 오디오(LC3)가 활성화됩니다. 기존 페어링을 삭제 후 진행해 주세요.",
+                        "Enable pairing mode and connect via Fast Pair to activate LE Audio (LC3). Remove any existing pairing first.",
+                    )
                 } else {
-                    "페어링 모드를 켠 뒤 Windows 블루투스 설정에서 'LE 오디오 사용'을 켜고 다시 연결하면 LC3가 활성화됩니다. 기존 페어링을 삭제 후 진행해 주세요."
+                    tr(
+                        "페어링 모드를 켠 뒤 Windows 블루투스 설정에서 'LE 오디오 사용'을 켜고 다시 연결하면 LC3가 활성화됩니다. 기존 페어링을 삭제 후 진행해 주세요.",
+                        "Enable pairing mode, turn on 'Use LE Audio' in Windows Bluetooth settings, and re-pair to activate LC3. Remove any existing pairing first.",
+                    )
                 };
                 ui.label(RichText::new(tip).size(11.5).color(TEXT_MUTED));
             });
@@ -912,13 +940,17 @@ pub fn draw_connect_tab(
                     let pending = state.le_audio_pending.is_some();
                     let ready = state.le_audio_changeable && !pending;
                     ui.add_enabled_ui(ready, |ui| {
-                        let label = if pending { "활성화 중…" } else { "이어버드 LE 오디오 활성화" };
+                        let label = if pending {
+                            tr("활성화 중…", "Enabling…")
+                        } else {
+                            tr("이어버드 LE 오디오 활성화", "Enable Earbud LE Audio")
+                        };
                         if gold_button(ui, label, ui.available_width()) {
                             actions.push(DeviceAction::SetLeAudio(true));
                         }
                     });
                     if state.le_audio_failed {
-                        ui.label(RichText::new("활성화를 확인하지 못했습니다.").size(11.5).color(SONY_AMBER));
+                        ui.label(RichText::new(tr("활성화를 확인하지 못했습니다.", "Could not confirm activation.")).size(11.5).color(SONY_AMBER));
                     }
                 });
                 ui.add_space(10.0);
@@ -931,11 +963,11 @@ pub fn draw_connect_tab(
                 let ready = state.connected && !pending && state.le_audio_changeable;
                 card(ui, |ui| {
                     let label = if pending {
-                        "연결 전환 중…"
+                        tr("연결 전환 중…", "Switching connection…")
                     } else if target == crate::AudioRoute::Classic {
-                        "일반 블루투스로 연결"
+                        tr("일반 블루투스로 연결", "Switch to Classic Bluetooth")
                     } else {
-                        "LE 오디오로 연결"
+                        tr("LE 오디오로 연결", "Switch to LE Audio")
                     };
                     ui.add_enabled_ui(ready, |ui| {
                         if gold_button(ui, label, ui.available_width()) {
@@ -943,9 +975,9 @@ pub fn draw_connect_tab(
                         }
                     });
                     if state.le_audio_failed {
-                        ui.label(RichText::new("전환을 확인하지 못했습니다. 다시 시도해 주세요.").size(11.5).color(SONY_AMBER));
+                        ui.label(RichText::new(tr("전환을 확인하지 못했습니다. 다시 시도해 주세요.", "Could not confirm switch. Please try again.")).size(11.5).color(SONY_AMBER));
                     } else if !ready && !pending {
-                        ui.label(RichText::new("양쪽 이어버드를 착용한 뒤 변경할 수 있습니다.").size(11.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(tr("양쪽 이어버드를 착용한 뒤 변경할 수 있습니다.", "Wear both earbuds to change this setting.")).size(11.5).color(TEXT_MUTED));
                     }
                 });
                 ui.add_space(10.0);
@@ -959,18 +991,21 @@ pub fn draw_connect_tab(
                 state.connected && state.le_audio_pending.is_none() && state.le_audio_changeable;
             let mut next_le = state.le_audio_pending.unwrap_or(enabled);
             let (subtitle, sub_color) = match state.le_audio_pending {
-                Some(true) => ("LE 오디오 켜는 중…", SONY_BLUE),
-                Some(false) => ("LE 오디오 끄는 중…", SONY_BLUE),
+                Some(true) => (tr("LE 오디오 켜는 중…", "Enabling LE Audio…"), SONY_BLUE),
+                Some(false) => (tr("LE 오디오 끄는 중…", "Disabling LE Audio…"), SONY_BLUE),
                 None if !state.le_audio_changeable => (
-                    "양쪽 이어버드를 착용한 뒤 변경할 수 있습니다.",
+                    tr("양쪽 이어버드를 착용한 뒤 변경할 수 있습니다.", "Wear both earbuds to change this setting."),
                     TEXT_MUTED,
                 ),
                 None if state.le_audio_failed => (
-                    "전환을 확인하지 못했습니다. 다시 시도해 주세요.",
+                    tr("전환을 확인하지 못했습니다. 다시 시도해 주세요.", "Could not confirm switch. Please try again."),
                     SONY_AMBER,
                 ),
                 None if active && le_audio_locked => (
-                    "설정을 변경하려면 아래 '일반 블루투스로 연결'을 눌러 주세요.",
+                    tr(
+                        "설정을 변경하려면 아래 '일반 블루투스로 연결'을 눌러 주세요.",
+                        "Press 'Switch to Classic Bluetooth' below to edit settings.",
+                    ),
                     TEXT_MUTED,
                 ),
                 None if is_xm4 && enabled => (
@@ -978,14 +1013,20 @@ pub fn draw_connect_tab(
                     TEXT_MUTED,
                 ),
                 None if is_xm4 => (
-                    "더 짧은 지연 시간으로 연결하는 LE 오디오를 켭니다.",
+                    tr(
+                        "더 짧은 지연 시간으로 연결하는 LE 오디오를 켭니다.",
+                        "Enables LE Audio for lower latency.",
+                    ),
                     TEXT_MUTED,
                 ),
-                None => ("저지연 · 저전력 LC3 오디오를 사용합니다.", TEXT_MUTED),
+                None => (
+                    tr("저지연 · 저전력 LC3 오디오를 사용합니다.", "Uses low-latency, low-power LC3 audio."),
+                    TEXT_MUTED,
+                ),
             };
             ui.horizontal(|ui| {
                 toggle_caption(ui, |ui| {
-                    ui.label(RichText::new("LE 오디오 (LC3)").size(15.0).strong());
+                    ui.label(RichText::new(tr("LE 오디오 (LC3)", "LE Audio (LC3)")).size(15.0).strong());
                     if !subtitle.is_empty() {
                         ui.label(RichText::new(subtitle).size(11.5).color(sub_color));
                     }
@@ -998,9 +1039,9 @@ pub fn draw_connect_tab(
                             } else {
                                 actions.push(DeviceAction::SetLeAudio(next_le));
                                 *toast = Some(if next_le {
-                                    "LE 오디오를 켭니다.".to_string()
+                                    tr("LE 오디오를 켭니다.", "Enabling LE Audio.").to_string()
                                 } else {
-                                    "LE 오디오를 끕니다.".to_string()
+                                    tr("LE 오디오를 끕니다.", "Disabling LE Audio.").to_string()
                                 });
                             }
                         }
@@ -1009,7 +1050,11 @@ pub fn draw_connect_tab(
             });
             if is_xm4 && (enabled || active) {
                 ui.add_space(9.0);
-                let label = if active { "일반 블루투스로 연결" } else { "LE 오디오로 연결" };
+                let label = if active {
+                    tr("일반 블루투스로 연결", "Switch to Classic Bluetooth")
+                } else {
+                    tr("LE 오디오로 연결", "Switch to LE Audio")
+                };
                 ui.add_enabled_ui(state.le_audio_pending.is_none(), |ui| {
                     if gold_button(ui, label, ui.available_width()) {
                         *requested_route = Some(if active { crate::AudioRoute::Classic } else { crate::AudioRoute::Lc3 });
@@ -1020,7 +1065,7 @@ pub fn draw_connect_tab(
                     ui.add_enabled_ui(state.connected && state.le_audio_pending.is_none(), |ui| {
                         if centered_button(
                             ui,
-                            "LE 오디오 페어링 모드",
+                            tr("LE 오디오 페어링 모드", "LE Audio Pairing Mode"),
                             Vec2::new(ui.available_width(), 32.0),
                             false,
                             TEXT_PRIMARY,
@@ -1048,9 +1093,9 @@ pub fn draw_connect_tab(
             || state.le_audio_pending == Some(true)
             || xm4_le_active(state));
     let connect_lock_msg = if xm4_multipoint_locked {
-        "LE 오디오 사용 중에는 사용할 수 없습니다."
+        tr("LE 오디오 사용 중에는 사용할 수 없습니다.", "Unavailable while LE Audio is active.")
     } else {
-        "일반 블루투스로 전환 후 변경하세요."
+        tr("일반 블루투스로 전환 후 변경하세요.", "Switch to Classic Bluetooth to edit.")
     };
     locked_cards_scope(
         ui,
@@ -1069,7 +1114,7 @@ pub fn draw_connect_tab(
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     toggle_caption(ui, |ui| {
-                        ui.label(RichText::new("2대 기기 동시 연결").size(15.0).strong());
+                        ui.label(RichText::new(tr("2대 기기 동시 연결", "Connect to 2 Devices")).size(15.0).strong());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if toggle_switch(ui, &mut enabled).changed() {
@@ -1086,26 +1131,26 @@ pub fn draw_connect_tab(
     if state.multipoint.supported {
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("연결된 기기").size(15.0).strong());
+                ui.label(RichText::new(tr("연결된 기기", "Connected Devices")).size(15.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut pm = state.multipoint.pairing_mode;
                     if toggle_switch(ui, &mut pm).changed() {
                         actions.push(DeviceAction::SetPairingMode(pm));
                         *toast = Some(if pm {
-                            "새 기기 페어링 모드를 시작했습니다.".to_string()
+                            tr("새 기기 페어링 모드를 시작했습니다.", "Pairing mode started.").to_string()
                         } else {
-                            "페어링 모드를 종료했습니다.".to_string()
+                            tr("페어링 모드를 종료했습니다.", "Pairing mode stopped.").to_string()
                         });
                     }
                     ui.label(
-                        RichText::new("페어링 모드")
+                        RichText::new(tr("페어링 모드", "Pairing"))
                             .size(12.0)
                             .color(TEXT_SECONDARY),
                     );
                     ui.add_space(4.0);
                     if centered_button(
                         ui,
-                        "새로고침",
+                        tr("새로고침", "Refresh"),
                         Vec2::new(58.0, 24.0),
                         false,
                         SONY_BLUE,
@@ -1116,7 +1161,7 @@ pub fn draw_connect_tab(
                     .clicked()
                     {
                         actions.push(DeviceAction::RefreshMultipoint);
-                        *toast = Some("연결된 기기 목록을 새로고침했습니다.".to_string());
+                        *toast = Some(tr("연결된 기기 목록을 새로고침했습니다.", "Device list refreshed.").to_string());
                     }
                 });
             });
@@ -1124,7 +1169,7 @@ pub fn draw_connect_tab(
 
             if state.multipoint.devices.is_empty() {
                 ui.label(
-                    RichText::new("등록된 기기 목록을 불러오는 중...")
+                    RichText::new(tr("등록된 기기 목록을 불러오는 중...", "Loading paired devices..."))
                         .size(12.5)
                         .color(TEXT_MUTED),
                 );
@@ -1185,28 +1230,49 @@ pub fn draw_connect_tab(
                                             if state.multipoint.route_control
                                                 == RouteControl::Unavailable
                                             {
-                                                ("잠금 확인 실패", SONY_AMBER)
+                                                (tr("잠금 확인 실패", "Lock check failed"), SONY_AMBER)
                                             } else if state.multipoint.route_control
                                                 == RouteControl::Checking
                                             {
-                                                ("잠금 확인 중", SONY_AMBER)
+                                                (tr("잠금 확인 중", "Checking lock"), SONY_AMBER)
                                             } else if hw_locked {
-                                                (if is_xm6 { "선택됨 · 잠금" } else { "재생 중 · 잠금" }, SONY_AMBER)
+                                                (
+                                                    if is_xm6 {
+                                                        tr("선택됨 · 잠금", "Selected · Locked")
+                                                    } else {
+                                                        tr("재생 중 · 잠금", "Playing · Locked")
+                                                    },
+                                                    SONY_AMBER,
+                                                )
                                             } else {
-                                                (if is_xm6 { "선택됨 · 잠금 적용 중" } else { "재생 중 · 잠금 적용 중" }, SONY_AMBER)
+                                                (
+                                                    if is_xm6 {
+                                                        tr("선택됨 · 잠금 적용 중", "Selected · Locking")
+                                                    } else {
+                                                        tr("재생 중 · 잠금 적용 중", "Playing · Locking")
+                                                    },
+                                                    SONY_AMBER,
+                                                )
                                             }
                                         } else if dev.is_playback_device {
-                                            (if is_xm6 { "선택됨" } else { "재생 중" }, accent)
+                                            (
+                                                if is_xm6 {
+                                                    tr("선택됨", "Selected")
+                                                } else {
+                                                    tr("재생 중", "Playing")
+                                                },
+                                                accent,
+                                            )
                                         } else if dev.connected && is_locked {
-                                            ("연결됨 · 잠금 대기", SONY_AMBER)
+                                            (tr("연결됨 · 잠금 대기", "Connected · Lock pending"), SONY_AMBER)
                                         } else if dev.connected {
-                                            ("연결됨", if pending { SONY_BLUE } else { accent })
+                                            (tr("연결됨", "Connected"), if pending { SONY_BLUE } else { accent })
                                         } else if is_hidden_local && xm4_multipoint_locked {
-                                            ("이 기기 연결됨", TEXT_MUTED)
+                                            (tr("이 기기 연결됨", "This device connected"), TEXT_MUTED)
                                         } else if is_hidden_local {
-                                            ("이 기기 연결됨 (펌웨어 미표시)", SONY_AMBER)
+                                            (tr("이 기기 연결됨 (펌웨어 미표시)", "This device connected (unlisted by FW)"), SONY_AMBER)
                                         } else if is_locked {
-                                            ("잠금 유지 중", SONY_AMBER)
+                                            (tr("잠금 유지 중", "Lock active"), SONY_AMBER)
                                         } else {
                                             ("", TEXT_MUTED)
                                         };
@@ -1230,14 +1296,15 @@ pub fn draw_connect_tab(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if dev.connected {
-                                        if action_button(ui, "해제", false) {
+                                        if action_button(ui, tr("해제", "Drop"), false) {
                                             actions.push(DeviceAction::MultipointDisconnect(
                                                 dev.mac.clone(),
                                             ));
-                                            *toast = Some(format!(
-                                                "{} 연결 해제를 요청했습니다.",
-                                                dev.name
-                                            ));
+                                            *toast = Some(if is_ko() {
+                                                format!("{} 연결 해제를 요청했습니다.", dev.name)
+                                            } else {
+                                                format!("Requested disconnect for {}.", dev.name)
+                                            });
                                         }
                                         if can_switch {
                                             let show_lock = dev.is_playback_device || is_locked;
@@ -1264,18 +1331,21 @@ pub fn draw_connect_tab(
                                                 return;
                                             }
                                             if removing.is_none() && centered_button(
-                                                ui, "삭제", Vec2::new(56.0, 28.0), false,
+                                                ui, tr("삭제", "Forget"), Vec2::new(56.0, 28.0), false,
                                                 SONY_LOW_RED, SURFACE_CONTROL, 7.0, 12.0,
                                             ).clicked() {
                                                 *confirm_unpair = Some(dev.clone());
                                             }
                                         }
-                                        if !is_hidden_local && action_button(ui, "연결", false) {
+                                        if !is_hidden_local && action_button(ui, tr("연결", "Connect"), false) {
                                             actions.push(DeviceAction::MultipointConnect(
                                                 dev.mac.clone(),
                                             ));
-                                            *toast =
-                                                Some(format!("{} 연결을 요청했습니다.", dev.name));
+                                            *toast = Some(if is_ko() {
+                                                format!("{} 연결을 요청했습니다.", dev.name)
+                                            } else {
+                                                format!("Requested connection to {}.", dev.name)
+                                            });
                                         }
                                         if is_locked && playback_button(ui, true, true, false) {
                                             actions
@@ -1290,10 +1360,14 @@ pub fn draw_connect_tab(
             }
 
             let control_note = match state.multipoint.route_control {
-                RouteControl::Checking => Some("주 이어버드에서 재생 기기를 확인하고 있습니다."),
-                RouteControl::Unavailable => {
-                    Some("주 이어버드에 연결할 수 없어 변경하지 못했습니다. 다시 시도해 주세요.")
-                }
+                RouteControl::Checking => Some(tr(
+                    "주 이어버드에서 재생 기기를 확인하고 있습니다.",
+                    "Checking active playback device on primary earbud.",
+                )),
+                RouteControl::Unavailable => Some(tr(
+                    "주 이어버드에 연결할 수 없어 변경하지 못했습니다. 다시 시도해 주세요.",
+                    "Could not reach primary earbud to apply change. Please retry.",
+                )),
                 RouteControl::Ready => None,
             };
             if let Some(note) = control_note {
@@ -1328,9 +1402,14 @@ pub fn draw_connect_tab(
                             );
                             if let Some(blk) = blocking {
                                 ui.add_space(8.0);
+                                let force_lbl = if is_ko() {
+                                    format!("강제 전환 ({} 잠시 해제 후 재연결)", blk.name)
+                                } else {
+                                    format!("Force Switch (briefly drop {})", blk.name)
+                                };
                                 if centered_button(
                                     ui,
-                                    &format!("강제 전환 ({} 잠시 해제 후 재연결)", blk.name),
+                                    &force_lbl,
                                     Vec2::new(inner_w, 30.0),
                                     true,
                                     SONY_BLUE,
@@ -1343,15 +1422,27 @@ pub fn draw_connect_tab(
                                     actions.push(DeviceAction::MultipointForceSwitch {
                                         blocking_mac: blk.mac.clone(),
                                     });
-                                    *toast = Some(format!(
-                                        "{} 연결을 잠시 해제해 전환합니다 (4초 후 자동 재연결).",
-                                        blk.name
-                                    ));
+                                    *toast = Some(if is_ko() {
+                                        format!(
+                                            "{} 연결을 잠시 해제해 전환합니다 (4초 후 자동 재연결).",
+                                            blk.name
+                                        )
+                                    } else {
+                                        format!(
+                                            "Briefly disconnecting {} to switch (auto-reconnects in 4s).",
+                                            blk.name
+                                        )
+                                    });
                                 }
                                 ui.add_space(6.0);
+                                let drop_lbl = if is_ko() {
+                                    format!("{} 연결 해제하고 소리 넘기기", blk.name)
+                                } else {
+                                    format!("Disconnect {} and take audio", blk.name)
+                                };
                                 if centered_button(
                                     ui,
-                                    &format!("{} 연결 해제하고 소리 넘기기", blk.name),
+                                    &drop_lbl,
                                     Vec2::new(inner_w, 28.0),
                                     false,
                                     SONY_BLUE,
@@ -1363,10 +1454,17 @@ pub fn draw_connect_tab(
                                 {
                                     actions
                                         .push(DeviceAction::MultipointDisconnect(blk.mac.clone()));
-                                    *toast = Some(format!(
-                                        "{} 연결을 해제해 현재 기기로 소리를 전환합니다.",
-                                        blk.name
-                                    ));
+                                    *toast = Some(if is_ko() {
+                                        format!(
+                                            "{} 연결을 해제해 현재 기기로 소리를 전환합니다.",
+                                            blk.name
+                                        )
+                                    } else {
+                                        format!(
+                                            "Disconnecting {} to move audio to this device.",
+                                            blk.name
+                                        )
+                                    });
                                 }
                             }
                         });
@@ -1390,9 +1488,14 @@ pub fn draw_connect_tab(
                 if let Some(blk) = blocking {
                     ui.add_space(8.0);
                     let btn_w = ui.available_width().max(120.0);
+                    let lock_lbl = if is_ko() {
+                        format!("강제 전환 ({} 잠시 해제 후 잠금)", blk.name)
+                    } else {
+                        format!("Force Switch (drop {} & lock)", blk.name)
+                    };
                     if centered_button(
                         ui,
-                        &format!("강제 전환 ({} 잠시 해제 후 잠금)", blk.name),
+                        &lock_lbl,
                         Vec2::new(btn_w, 30.0),
                         true,
                         SONY_BLUE,
@@ -1405,10 +1508,17 @@ pub fn draw_connect_tab(
                         actions.push(DeviceAction::MultipointForceSwitch {
                             blocking_mac: blk.mac.clone(),
                         });
-                        *toast = Some(format!(
-                            "{} 연결을 잠시 해제해 잠금을 적용합니다 (4초 후 자동 재연결).",
-                            blk.name
-                        ));
+                        *toast = Some(if is_ko() {
+                            format!(
+                                "{} 연결을 잠시 해제해 잠금을 적용합니다 (4초 후 자동 재연결).",
+                                blk.name
+                            )
+                        } else {
+                            format!(
+                                "Briefly disconnecting {} to lock (auto-reconnects in 4s).",
+                                blk.name
+                            )
+                        });
                     }
                 }
             }
@@ -1416,19 +1526,19 @@ pub fn draw_connect_tab(
     } else if le_audio_locked || xm4_multipoint_locked {
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("연결된 기기").size(15.0).strong());
+                ui.label(RichText::new(tr("연결된 기기", "Connected Devices")).size(15.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut pm = false;
                     let _ = toggle_switch(ui, &mut pm);
                     ui.label(
-                        RichText::new("페어링 모드")
+                        RichText::new(tr("페어링 모드", "Pairing"))
                             .size(12.0)
                             .color(TEXT_SECONDARY),
                     );
                     ui.add_space(4.0);
                     let _ = centered_button(
                         ui,
-                        "새로고침",
+                        tr("새로고침", "Refresh"),
                         Vec2::new(58.0, 24.0),
                         false,
                         SONY_BLUE,
@@ -1445,13 +1555,13 @@ pub fn draw_connect_tab(
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("연결된 기기 확인 중…").strong());
+                ui.label(RichText::new(tr("연결된 기기 확인 중…", "Checking connected devices…")).strong());
             });
         });
     } else if setting.is_none() && !is_xm4 {
         // The device list can disappear while the multipoint switch is off.
         card(ui, |ui| {
-            ui.label(RichText::new("멀티포인트 미지원 기기").strong());
+            ui.label(RichText::new(tr("멀티포인트 미지원 기기", "Multipoint not supported")).strong());
         });
     }
     });
@@ -1460,6 +1570,41 @@ pub fn draw_connect_tab(
 // =============================================================================
 // TAB 3: SYSTEM (Battery Care, Touch Sensor, Auto Power Off, Wearing, Power Off)
 // =============================================================================
+
+pub(super) fn draw_language_row(
+    ui: &mut Ui,
+    current: LanguagePref,
+    next: &mut Option<LanguagePref>,
+) {
+    ui.label(RichText::new(tr("언어", "Language")).size(13.5));
+    ui.add_space(6.0);
+    ui.columns(3, |cols| {
+        let items = [
+            (LanguagePref::Auto, tr("자동", "Auto")),
+            (LanguagePref::Korean, "한국어"),
+            (LanguagePref::English, "English"),
+        ];
+        for (idx, (pref, label)) in items.into_iter().enumerate() {
+            let selected = current == pref;
+            let w = cols[idx].available_width();
+            if centered_button(
+                &mut cols[idx],
+                label,
+                Vec2::new(w, 28.0),
+                selected,
+                SONY_BLUE,
+                SURFACE_CONTROL,
+                6.0,
+                12.0,
+            )
+            .clicked()
+                && !selected
+            {
+                *next = Some(pref);
+            }
+        }
+    });
+}
 
 pub(super) fn draw_notice_reset_row(
     ui: &mut Ui,
@@ -1472,9 +1617,12 @@ pub(super) fn draw_notice_reset_row(
         ui.vertical(|ui| {
             ui.set_max_width(caption_w);
             ui.spacing_mut().item_spacing.y = 3.0;
-            ui.label(RichText::new("안내 팝업 초기화").size(13.5));
+            ui.label(RichText::new(tr("안내 팝업 초기화", "Reset Notices")).size(13.5));
             ui.label(
-                RichText::new("'다시 보지 않기'로 숨긴 안내를 다시 표시합니다.")
+                RichText::new(tr(
+                    "'다시 보지 않기'로 숨긴 안내를 다시 표시합니다.",
+                    "Show notices hidden with 'Don't show again'.",
+                ))
                     .size(11.5)
                     .color(TEXT_MUTED),
             );
@@ -1483,7 +1631,7 @@ pub(super) fn draw_notice_reset_row(
             ui.add_enabled_ui(can_reset, |ui| {
                 if centered_button(
                     ui,
-                    "초기화",
+                    tr("초기화", "Reset"),
                     Vec2::new(64.0, 28.0),
                     false,
                     SONY_BLUE,
@@ -1508,20 +1656,32 @@ pub(super) fn draw_shizuku_settings_row(
 ) {
     let mut enabled = shizuku.user_enabled;
     let (subtitle, sub_col) = if !shizuku.user_enabled {
-        ("WF-1000XM4 7.5ms 왜곡 방지 코덱 설정에 사용합니다.", TEXT_MUTED)
+        (
+            tr(
+                "WF-1000XM4 7.5ms 왜곡 방지 코덱 설정에 사용합니다.",
+                "Used for WF-1000XM4 7.5ms anti-distortion codec.",
+            ),
+            TEXT_MUTED,
+        )
     } else if !shizuku.installed {
-        ("Shizuku 앱이 설치되어 있지 않습니다.", SONY_AMBER)
+        (tr("Shizuku 앱이 설치되어 있지 않습니다.", "Shizuku app is not installed."), SONY_AMBER)
     } else if !shizuku.binder_alive {
-        ("Shizuku 서비스가 실행 중이지 않습니다.", SONY_AMBER)
+        (tr("Shizuku 서비스가 실행 중이지 않습니다.", "Shizuku service is not running."), SONY_AMBER)
     } else if !shizuku.permission_granted {
-        ("Shizuku 권한 승인이 필요합니다.", SONY_AMBER)
+        (tr("Shizuku 권한 승인이 필요합니다.", "Shizuku permission is required."), SONY_AMBER)
     } else {
-        ("연동됨 · 연결 탭에서 7.5ms 코덱 고정 가능", SONY_BLUE)
+        (
+            tr(
+                "연동됨 · 연결 탭에서 7.5ms 코덱 고정 가능",
+                "Connected · 7.5ms codec lock available in Connect tab",
+            ),
+            SONY_BLUE,
+        )
     };
 
     ui.horizontal(|ui| {
         toggle_caption(ui, |ui| {
-            ui.label(RichText::new("Shizuku 사용").size(13.5));
+            ui.label(RichText::new(tr("Shizuku 사용", "Use Shizuku")).size(13.5));
             ui.label(RichText::new(subtitle).size(11.5).color(sub_col));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1535,7 +1695,7 @@ pub(super) fn draw_shizuku_settings_row(
         ui.add_space(8.0);
         if centered_button(
             ui,
-            "Shizuku 권한 승인 요청",
+            tr("Shizuku 권한 승인 요청", "Request Shizuku Permission"),
             Vec2::new(ui.available_width(), 28.0),
             true,
             SONY_BLUE,
@@ -1561,44 +1721,65 @@ fn draw_xm4_shizuku_codec_card(
         let mut on = shizuku.is_ready() && shizuku.xm4_75ms_enabled;
         let (tag, subtitle, sub_col) = if !shizuku.user_enabled {
             (
-                "Shizuku 꺼짐",
-                "상단 설정에서 'Shizuku 사용'을 켜면 활성화됩니다.",
+                tr("Shizuku 꺼짐", "Shizuku Off"),
+                tr(
+                    "상단 설정에서 'Shizuku 사용'을 켜면 활성화됩니다.",
+                    "Enable 'Use Shizuku' in App Settings above.",
+                ),
                 TEXT_MUTED,
             )
         } else if !shizuku.installed {
             (
-                "미설치",
-                "Shizuku 앱이 설치되어 있지 않아 비활성화되었습니다.",
+                tr("미설치", "Not Installed"),
+                tr(
+                    "Shizuku 앱이 설치되어 있지 않아 비활성화되었습니다.",
+                    "Disabled because the Shizuku app is not installed.",
+                ),
                 SONY_AMBER,
             )
         } else if !shizuku.binder_alive {
             (
-                "미연결",
-                "Shizuku 서비스가 실행 중이지 않아 비활성화되었습니다.",
+                tr("미연결", "Not Running"),
+                tr(
+                    "Shizuku 서비스가 실행 중이지 않아 비활성화되었습니다.",
+                    "Disabled because the Shizuku service is not running.",
+                ),
                 SONY_AMBER,
             )
         } else if !shizuku.permission_granted {
             (
-                "권한 필요",
-                "상단 설정에서 Shizuku 권한을 승인하면 활성화됩니다.",
+                tr("권한 필요", "Permission Needed"),
+                tr(
+                    "상단 설정에서 Shizuku 권한을 승인하면 활성화됩니다.",
+                    "Approve Shizuku permission in App Settings above.",
+                ),
                 SONY_AMBER,
             )
         } else if shizuku.xm4_75ms_live {
             (
-                "Shizuku 연동",
-                "적용 중 · 48kHz / 7.5ms / 192kbps (좌우 더블링 방지)",
+                tr("Shizuku 연동", "Shizuku Active"),
+                tr(
+                    "적용 중 · 48kHz / 7.5ms / 192kbps (좌우 더블링 방지)",
+                    "Active · 48kHz / 7.5ms / 192kbps (anti-doubling)",
+                ),
                 SONY_BLUE,
             )
         } else if shizuku.xm4_75ms_enabled {
             (
-                "Shizuku 연동",
-                "켜짐 · LE 오디오 연결 시 48kHz / 7.5ms / 192kbps로 고정합니다.",
+                tr("Shizuku 연동", "Shizuku Active"),
+                tr(
+                    "켜짐 · LE 오디오 연결 시 48kHz / 7.5ms / 192kbps로 고정합니다.",
+                    "On · Locks 48kHz / 7.5ms / 192kbps when LE Audio connects.",
+                ),
                 TEXT_SECONDARY,
             )
         } else {
             (
-                "Shizuku 연동",
-                "48kHz · 7.5ms · 192kbps로 고정해 좌우 더블링을 방지합니다.",
+                tr("Shizuku 연동", "Shizuku Active"),
+                tr(
+                    "48kHz · 7.5ms · 192kbps로 고정해 좌우 더블링을 방지합니다.",
+                    "Locks 48kHz · 7.5ms · 192kbps to prevent L/R doubling.",
+                ),
                 TEXT_MUTED,
             )
         };
@@ -1607,7 +1788,7 @@ fn draw_xm4_shizuku_codec_card(
             ui.horizontal(|ui| {
                 toggle_caption(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("7.5ms 왜곡 방지 코덱").size(15.0).strong());
+                        ui.label(RichText::new(tr("7.5ms 왜곡 방지 코덱", "7.5ms Anti-Distortion Codec")).size(15.0).strong());
                         spec_tag(ui, tag);
                     });
                     ui.label(RichText::new(subtitle).size(11.5).color(sub_col));
@@ -1640,7 +1821,7 @@ mod locked_shake_tests {
 pub(super) fn draw_desktop_options(ui: &mut Ui, next: &mut crate::DesktopPrefs) {
     ui.horizontal(|ui| {
         toggle_caption(ui, |ui| {
-            ui.label(RichText::new("창 닫을 때 트레이로 최소화").size(13.5));
+            ui.label(RichText::new(tr("창 닫을 때 트레이로 최소화", "Minimize to tray on close")).size(13.5));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             toggle_switch(ui, &mut next.close_to_tray);
@@ -1653,7 +1834,7 @@ pub(super) fn draw_desktop_options(ui: &mut Ui, next: &mut crate::DesktopPrefs) 
 
     ui.horizontal(|ui| {
         toggle_caption(ui, |ui| {
-            ui.label(RichText::new("Windows 시작 시 트레이로 자동 실행").size(13.5));
+            ui.label(RichText::new(tr("Windows 시작 시 트레이로 자동 실행", "Start in tray with Windows")).size(13.5));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             toggle_switch(ui, &mut next.start_with_windows);
@@ -1679,7 +1860,7 @@ pub fn draw_system_tab(
         ui,
         "system_locked",
         le_audio_locked,
-        "일반 블루투스로 전환 후 변경하세요.",
+        tr("일반 블루투스로 전환 후 변경하세요.", "Switch to Classic Bluetooth to edit."),
         |ui| {
     // 1. Battery Care Card
     if state.battery_care.supported {
@@ -1689,24 +1870,39 @@ pub fn draw_system_tab(
             ui.horizontal(|ui| {
                 toggle_caption(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("배터리 관리").size(15.0).strong());
+                        ui.label(RichText::new(tr("배터리 관리", "Battery Care")).size(15.0).strong());
                         if let Some(pct) = bc.threshold_pct {
-                            spec_tag(ui, &format!("{pct}% 제한"));
+                            let tag_txt = if is_ko() {
+                                format!("{pct}% 제한")
+                            } else {
+                                format!("{pct}% limit")
+                            };
+                            spec_tag(ui, &tag_txt);
                         }
                     });
                     let desc = match bc.kind {
                         Some(BatteryCareKind::CaringChargeWithThresholdV2T2 { threshold_pct }) => {
-                            format!(
-                                "충전을 약 {threshold_pct}%에서 제한해 배터리 열화를 완화합니다."
-                            )
+                            if is_ko() {
+                                format!("충전을 약 {threshold_pct}%에서 제한해 배터리 열화를 완화합니다.")
+                            } else {
+                                format!("Limits charging around {threshold_pct}% to reduce battery wear.")
+                            }
                         }
                         Some(BatteryCareKind::CaringChargeV2T1) => {
-                            "완충 스트레스를 줄여 배터리 수명을 보호합니다.".to_string()
+                            tr(
+                                "완충 스트레스를 줄여 배터리 수명을 보호합니다.",
+                                "Reduces full-charge stress to extend battery lifespan.",
+                            )
+                            .to_string()
                         }
                         Some(BatteryCareKind::BatterySafeModeV2T1) => {
-                            "배터리 보호 모드로 충전 수명을 유지합니다.".to_string()
+                            tr(
+                                "배터리 보호 모드로 충전 수명을 유지합니다.",
+                                "Preserves battery longevity with safe charging mode.",
+                            )
+                            .to_string()
                         }
-                        None => "배터리 수명 보호 기능".to_string(),
+                        None => tr("배터리 수명 보호 기능", "Battery lifespan protection").to_string(),
                     };
                     ui.label(RichText::new(desc).size(11.5).color(TEXT_MUTED));
                 });
@@ -1723,7 +1919,7 @@ pub fn draw_system_tab(
     // 2. Touch Sensor Presets Card
     if state.touch_sensor.supported && !state.touch_sensor.presets.is_empty() {
         card(ui, |ui| {
-            ui.label(RichText::new("터치 센서 기능 변경").size(15.0).strong());
+            ui.label(RichText::new(tr("터치 센서 기능 변경", "Change Touch Sensor Function")).size(15.0).strong());
             ui.add_space(10.0);
             let mut presets = state.touch_sensor.presets.clone();
             let mut changed = false;
@@ -1734,10 +1930,10 @@ pub fn draw_system_tab(
                     ui.add_space(8.0);
                 }
                 let side = match (state.touch_sensor.presets.len(), idx) {
-                    (2, 0) => "왼쪽 (L)",
-                    (2, 1) => "오른쪽 (R)",
-                    (1, 0) => "헤드폰 버튼",
-                    _ => "센서",
+                    (2, 0) => tr("왼쪽 (L)", "Left (L)"),
+                    (2, 1) => tr("오른쪽 (R)", "Right (R)"),
+                    (1, 0) => tr("헤드폰 버튼", "Headphone Button"),
+                    _ => tr("센서", "Sensor"),
                 };
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(side).size(13.5));
@@ -1766,10 +1962,10 @@ pub fn draw_system_tab(
                     hairline(ui);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("주변 사운드 제어 전환 모드").size(13.5));
+                        ui.label(RichText::new(tr("주변 사운드 제어 전환 모드", "Ambient Control Cycle")).size(13.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
-                                RichText::new("터치 시 전환 · 최소 2개")
+                                RichText::new(tr("터치 시 전환 · 최소 2개", "Tap to cycle · min 2"))
                                     .size(11.5)
                                     .color(TEXT_MUTED),
                             );
@@ -1786,9 +1982,9 @@ pub fn draw_system_tab(
                     ui.add_enabled_ui(!pending, |ui| {
                         ui.columns(3, |cols| {
                             let items = [
-                                (0usize, "노이즈 캔슬링", nc_on),
-                                (1usize, "주변 사운드", asm_on),
-                                (2usize, "끄기", off_on),
+                                (0usize, tr("노이즈 캔슬링", "ANC"), nc_on),
+                                (1usize, tr("주변 사운드", "Ambient"), asm_on),
+                                (2usize, tr("끄기", "Off"), off_on),
                             ];
                             for (idx, base_label, selected) in items {
                                 let can_toggle = !selected || active_count > 2;
@@ -1838,10 +2034,22 @@ pub fn draw_system_tab(
                         .data(|d| d.get_temp::<f64>(hint_id))
                         .is_some_and(|until| now_t < until);
                     let cycle_notice = match state.touch_sensor.ambient_cycle_status {
-                        TouchWriteStatus::Pending => Some("전환 모드 변경을 적용 중입니다."),
-                        TouchWriteStatus::Rejected => Some("이어버드가 전환 모드 변경을 거부했습니다."),
-                        TouchWriteStatus::Unconfirmed => Some("전환 모드 변경 결과를 확인하지 못했습니다. 다시 시도해 주세요."),
-                        TouchWriteStatus::Ready if show_min2_hint => Some("최소 2개 모드가 켜져 있어야 합니다."),
+                        TouchWriteStatus::Pending => Some(tr(
+                            "전환 모드 변경을 적용 중입니다.",
+                            "Applying cycle mode change.",
+                        )),
+                        TouchWriteStatus::Rejected => Some(tr(
+                            "이어버드가 전환 모드 변경을 거부했습니다.",
+                            "Earbuds rejected the cycle mode change.",
+                        )),
+                        TouchWriteStatus::Unconfirmed => Some(tr(
+                            "전환 모드 변경 결과를 확인하지 못했습니다. 다시 시도해 주세요.",
+                            "Could not confirm cycle mode change. Please retry.",
+                        )),
+                        TouchWriteStatus::Ready if show_min2_hint => Some(tr(
+                            "최소 2개 모드가 켜져 있어야 합니다.",
+                            "At least 2 modes must stay enabled.",
+                        )),
                         TouchWriteStatus::Ready => None,
                     };
                     if let Some(msg) = cycle_notice {
@@ -1852,9 +2060,18 @@ pub fn draw_system_tab(
             }
             let notice = match state.touch_sensor.write_status {
                 TouchWriteStatus::Ready => None,
-                TouchWriteStatus::Pending => Some("이어버드에서 변경 결과를 확인 중입니다."),
-                TouchWriteStatus::Rejected => Some("이어버드에 변경이 적용되지 않았습니다. 양쪽을 케이스에 넣고 뚜껑을 닫았다가 꺼내 다시 시도해 주세요."),
-                TouchWriteStatus::Unconfirmed => Some("이어버드에서 변경 결과를 확인하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요."),
+                TouchWriteStatus::Pending => Some(tr(
+                    "이어버드에서 변경 결과를 확인 중입니다.",
+                    "Confirming change with earbuds.",
+                )),
+                TouchWriteStatus::Rejected => Some(tr(
+                    "이어버드에 변경이 적용되지 않았습니다. 양쪽을 케이스에 넣고 뚜껑을 닫았다가 꺼내 다시 시도해 주세요.",
+                    "Change was not applied. Place both earbuds in the case, close the lid, then take them out and retry.",
+                )),
+                TouchWriteStatus::Unconfirmed => Some(tr(
+                    "이어버드에서 변경 결과를 확인하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.",
+                    "Could not confirm change with earbuds. Check the connection and retry.",
+                )),
             };
             if let Some(notice) = notice {
                 ui.add_space(8.0);
@@ -1885,7 +2102,7 @@ pub fn draw_system_tab(
         || state.power_off_supported
     {
         card(ui, |ui| {
-            ui.label(RichText::new("시스템").size(15.0).strong());
+            ui.label(RichText::new(tr("시스템", "System")).size(15.0).strong());
             let mut need_div = false;
 
             if state.voice_guidance.supported {
@@ -1893,11 +2110,12 @@ pub fn draw_system_tab(
                 let mut vg = state.voice_guidance.enabled;
                 ui.horizontal(|ui| {
                     toggle_caption(ui, |ui| {
-                        ui.label(RichText::new("음성 안내 및 알림음").size(13.5));
+                        ui.label(RichText::new(tr("음성 안내 및 알림음", "Notification & Voice Guide")).size(13.5));
                         ui.label(
-                            RichText::new(
+                            RichText::new(tr(
                                 "전원·블루투스 연결·배터리 부족 등의 음성 안내를 재생합니다.",
-                            )
+                                "Plays voice guidance for power, Bluetooth, and low battery.",
+                            ))
                             .size(11.5)
                             .color(TEXT_MUTED),
                         );
@@ -1920,9 +2138,12 @@ pub fn draw_system_tab(
                 let mut pause = state.wearing_pause_enabled;
                 ui.horizontal(|ui| {
                     toggle_caption(ui, |ui| {
-                        ui.label(RichText::new("착용 감지 일시정지").size(13.5));
+                        ui.label(RichText::new(tr("착용 감지 일시정지", "Pause When Removed")).size(13.5));
                         ui.label(
-                            RichText::new("이어폰을 벗으면 재생을 일시정지합니다.")
+                            RichText::new(tr(
+                                "이어폰을 벗으면 재생을 일시정지합니다.",
+                                "Pauses playback when headphones are taken off.",
+                            ))
                                 .size(11.5)
                                 .color(TEXT_MUTED),
                         );
@@ -1967,13 +2188,13 @@ pub fn draw_system_tab(
                 };
 
                 if options.len() <= 3 {
-                    ui.label(RichText::new("자동 전원 끄기").size(13.5));
+                    ui.label(RichText::new(tr("자동 전원 끄기", "Automatic Power Off")).size(13.5));
                     ui.add_space(6.0);
                     ui.columns(options.len(), |cols| {
                         for (i, opt) in options.iter().enumerate() {
                             let short_lbl = match opt {
-                                AutoPowerOffOption::WhenRemoved => "벗으면 자동 종료",
-                                AutoPowerOffOption::Disable => "끄기",
+                                AutoPowerOffOption::WhenRemoved => tr("벗으면 자동 종료", "When removed"),
+                                AutoPowerOffOption::Disable => tr("끄기", "Off"),
                                 other => other.label_ko(),
                             };
                             let sel = current == *opt;
@@ -1998,7 +2219,7 @@ pub fn draw_system_tab(
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("자동 전원 끄기").size(13.5));
+                        ui.label(RichText::new(tr("자동 전원 끄기", "Automatic Power Off")).size(13.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("auto_power_off")
                                 .selected_text(current.label_ko())
@@ -2055,8 +2276,10 @@ pub fn draw_system_tab(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let cur =
-                                        options.get(idx).map(String::as_str).unwrap_or("선택");
+                                    let cur = options
+                                        .get(idx)
+                                        .map(String::as_str)
+                                        .unwrap_or(tr("선택", "Select"));
                                     egui::ComboBox::from_id_salt(("gs_list", gs.slot))
                                         .selected_text(cur)
                                         .show_ui(ui, |ui| {
@@ -2088,17 +2311,17 @@ pub fn draw_system_tab(
                 ui.horizontal(|ui| {
                     if *confirm_power_off {
                         ui.label(
-                            RichText::new("기기 전원을 끄시겠습니까?")
+                            RichText::new(tr("기기 전원을 끄시겠습니까?", "Power off device?"))
                                 .color(SONY_LOW_RED)
                                 .size(13.0),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if action_button(ui, "취소", false) {
+                            if action_button(ui, tr("취소", "Cancel"), false) {
                                 *confirm_power_off = false;
                             }
                             if centered_button(
                                 ui,
-                                "전원 끄기",
+                                tr("전원 끄기", "Power Off"),
                                 Vec2::new(82.0, 28.0),
                                 true,
                                 SONY_LOW_RED,
@@ -2113,10 +2336,10 @@ pub fn draw_system_tab(
                             }
                         });
                     } else {
-                        ui.label(RichText::new("기기 전원").size(13.5).color(TEXT_SECONDARY));
+                        ui.label(RichText::new(tr("기기 전원", "Device Power")).size(13.5).color(TEXT_SECONDARY));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let btn = egui::Button::new(
-                                RichText::new("전원 끄기").size(12.0).color(SONY_LOW_RED),
+                                RichText::new(tr("전원 끄기", "Power Off")).size(12.0).color(SONY_LOW_RED),
                             )
                             .fill(SURFACE_TRACK)
                             .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
@@ -2135,17 +2358,23 @@ pub fn draw_system_tab(
 
 fn localize_gs<'a>(title: &'a str, subtitle: &'a str) -> (&'a str, &'a str) {
     match title {
-        "MULTIPOINT_SETTING" => ("2대 기기 동시 연결", ""),
+        "MULTIPOINT_SETTING" => (tr("2대 기기 동시 연결", "Connect to 2 Devices"), ""),
         "SIDETONE_SETTING" => (
-            "통화 중 내 목소리 듣기",
-            "통화 시 자신의 목소리를 자연스럽게 들려줍니다.",
+            tr("통화 중 내 목소리 듣기", "Capture Voice During a Phone Call"),
+            tr(
+                "통화 시 자신의 목소리를 자연스럽게 들려줍니다.",
+                "Hear your own voice naturally during calls.",
+            ),
         ),
         "TWS_ONE_SIDE_USE_NCASM_SETTING" => (
-            "한쪽 착용 시 노이즈 캔슬링",
-            "이어버드를 한쪽만 착용해도 ANC를 유지합니다.",
+            tr("한쪽 착용 시 노이즈 캔슬링", "Noise Cancelling with One Earbud"),
+            tr(
+                "이어버드를 한쪽만 착용해도 ANC를 유지합니다.",
+                "Keeps ANC active when wearing a single earbud.",
+            ),
         ),
-        "TAP_SENSITIVITY_SETTING" => ("탭 감도 설정", ""),
-        "TOUCH_SENSOR_SETTING" => ("터치 센서 사용", ""),
+        "TAP_SENSITIVITY_SETTING" => (tr("탭 감도 설정", "Tap Sensitivity"), ""),
+        "TOUCH_SENSOR_SETTING" => (tr("터치 센서 사용", "Touch Sensor"), ""),
         _ => (title, subtitle),
     }
 }

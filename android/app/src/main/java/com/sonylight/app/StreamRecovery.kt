@@ -18,7 +18,7 @@ import android.os.Handler
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresApi
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 private const val TAG = "SonyLightStream"
 
@@ -28,14 +28,15 @@ internal class StreamRecovery(
     private val context: Context,
     private val worker: Handler,
     private val audio: AudioManager,
-    private val refresh: () -> Unit,
-    private val connectMissing: (BluetoothDevice) -> Unit
+    private val refresh: () -> Unit
 ) {
     private val prefs = context.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE)
     private val policy = StreamPolicy()
     private var nextCheck = 0L
     private var wasPlaying = false
     private var lastRead = 0L
+    private var blockedUntil = 0L
+    private var lateSide: String? = null
     private val check = Runnable { refresh() }
     private var current: List<BluetoothDevice> = emptyList()
     private var profile: BluetoothLeAudio? = null
@@ -55,8 +56,15 @@ internal class StreamRecovery(
         private set
     @Volatile var knownPair: Pair<String, String>? = null
         private set
-    @Volatile var status = "휴대폰 재생 대기 중"
+    @Volatile var status = AppLocale.tr("휴대폰 재생 대기 중", "Waiting for phone playback", context)
         private set
+
+    fun refreshStatusLanguage() {
+        worker.post { refresh() }
+    }
+    private var unavailableServices: String? = null
+    private fun coolingOff() = SystemClock.elapsedRealtime() < blockedUntil
+    val allowLinkProbe get() = enabled && !busy && unavailableServices == null && !coolingOff()
 
     fun pairAddresses(): Pair<String, String>? =
         snapshot?.let { it.left to it.right } ?: knownPair
@@ -89,31 +97,72 @@ internal class StreamRecovery(
         -1
     }
 
-    /** No dump is saved or logged. Use only current LE Audio rows and drain the rest as bytes. */
+    private val history = LinkHistory(java.io.File(context.noBackupFilesDir, "xm6-links.log"))
+    @Volatile private var failedLink: Pair<String, Long>? = null
+    fun recentFailure(): String? = failedLink?.takeIf { SystemClock.elapsedRealtime() < it.second }?.first
+
+    // A Java-only one-sided dropout is handled separately from StreamPolicy.
+    // Recheck at the point of action, since its 4 s timer can beat settledLinks.
+    fun allowTemporaryProbe(target: String, pair: List<Bud>): Boolean {
+        if (!allowLinkProbe) return false
+        val health = if (hasDiagnostics()) read(pair).first else null
+        if (!allowTemporaryLink(target, recentFailure(), health)) {
+            if (health?.stereo != true) {
+                status = AppLocale.tr("LE 오디오 연결 실패 · 시스템 재연결 대기 중", "LE Audio link failed · waiting for system reconnect", context)
+                Log.i(TAG, "Skipping temporary link after LE failure")
+            }
+            return false
+        }
+        return allowLinkProbe && !BluetoothBridge.budCharging &&
+            audio.mode == AudioManager.MODE_NORMAL && audio.isMusicActive
+    }
+
+    // The player may already have stopped by the time the controller reports a failed retry.
+    private var observedLinks = emptySet<String>()
+    private val settledLinks = Runnable {
+        val le = profile ?: return@Runnable
+        if (busy || group < 0 || current.size != 2 || !hasDiagnostics()) return@Runnable
+        runCatching {
+            val pair = current.map { Bud(it.address, le.getGroupId(it),
+                le.getConnectionState(it) == BluetoothProfile.STATE_CONNECTED) }
+            if (pair.all { it.group == group } && pair.any { it.connected == true }) read(pair)
+        }.onFailure { Log.w(TAG, "Link history unavailable") }
+    }
+
+    /** No raw dump is saved. Parse the active table separately from the event history. */
     private fun read(pair: List<Bud>): Pair<StreamHealth?, Pair<String, String>?> {
-        if (!hasDiagnostics()) return null to null
+        if (!hasDiagnostics() || coolingOff()) return null to null
         val started = SystemClock.elapsedRealtime()
         return runCatching {
-            val proc = ProcessBuilder("/system/bin/dumpsys", "-t", "3", "bluetooth_manager")
-                .redirectErrorStream(true).start()
-            try {
-                val result = proc.inputStream.use { stream ->
-                    val lines = stream.bufferedReader().lineSequence()
-                        .dropWhile { !it.contains("== Active Groups:") }
-                        .take(1200)
-                        .toList()
-                    val buffer = ByteArray(32768)
-                    while (stream.read(buffer) >= 0) { /* discard */ }
-                    val health = StreamHealth.parse(lines.asSequence(), pair)
-                    val sides = health?.let { it.left to it.right }
-                        ?: StreamHealth.parsePairSides(lines.asSequence(), pair)
-                    health to sides
+            BluetoothDump.read { reader ->
+                val lines = reader.lineSequence()
+                    .dropWhile { !it.contains("== Active Groups:") }
+                    .take(1200)
+                    .toList()
+                if (lines.isEmpty() && SystemClock.elapsedRealtime() - started >= 3000) throw TimeoutException()
+                val health = StreamHealth.parse(lines.asSequence(), pair)
+                val sides = health?.let { it.left to it.right }
+                    ?: StreamHealth.parsePairSides(lines.asSequence(), pair)
+                val mapping = sides ?: knownPair
+                if (mapping != null) {
+                    runCatching {
+                        val failed = history.collect(reader.lineSequence(), mapping, pair.first().group)
+                        failedLink = failed?.let { it to (SystemClock.elapsedRealtime() + 30000) }
+                        if (lateSide != history.lateSide) Log.i(TAG, "Late join side=${history.lateSide}")
+                        lateSide = history.lateSide
+                    }.onFailure { Log.w(TAG, "Link history unavailable: ${it.javaClass.simpleName}") }
                 }
-                if (!proc.waitFor(1, TimeUnit.SECONDS) || proc.exitValue() != 0) null to null else result
-            } finally {
-                proc.destroy()
+                if (SystemClock.elapsedRealtime() - started >= 3500) throw TimeoutException()
+                health to sides
             }
-        }.onFailure { Log.w(TAG, "Bluetooth diagnostics unavailable: ${it.javaClass.simpleName}") }
+        }.onFailure {
+            if (it is TimeoutException || SystemClock.elapsedRealtime() - started >= 3000) {
+                // A Samsung dumpPerm timeout blocked the phone service for 120 s.
+                blockedUntil = started + 125000
+                snapshot = null
+                Log.w(TAG, "ASE sample deadline")
+            } else Log.w(TAG, "Bluetooth diagnostics unavailable: ${it.javaClass.simpleName}")
+        }
             .getOrElse { null to null }.also { (health, sides) ->
                 Log.i(TAG, "ASE left=${health?.leftPlaying} right=${health?.rightPlaying} media=${health?.media} pair=${sides != null} ms=${SystemClock.elapsedRealtime()-started}")
             }
@@ -122,16 +171,22 @@ internal class StreamRecovery(
     private fun cancelDetection() {
         worker.removeCallbacks(check)
         policy.observe(SystemClock.elapsedRealtime(), null)
+        policy.endPlayback()
         wasPlaying = false
         nextCheck = 0L
     }
 
     fun reset() {
+        worker.removeCallbacks(settledLinks)
+        observedLinks = emptySet()
+        lateSide = null
+        failedLink = null
+        unavailableServices = null
         speakerRoute = false
         cancelDetection()
         snapshot = null
         knownPair = null
-        if (!busy) status = "양쪽 이어버드 연결 대기 중"
+        if (!busy) status = AppLocale.tr("양쪽 이어버드 연결 대기 중", "Waiting for both earbuds to connect", context)
         current = emptyList()
         profile = null
         group = -1
@@ -149,6 +204,13 @@ internal class StreamRecovery(
         current = devices
         group = pair[0].group
         profile = le
+        val links = pair.filter { it.connected == true }.map { it.address }.toSet()
+        if (observedLinks != links) {
+            lateSide = null
+            observedLinks = links
+            worker.removeCallbacks(settledLinks)
+            worker.postDelayed(settledLinks, 8000)
+        }
         if (busy) return
         speakerRoute = onSpeaker(pair, charging)
         val now = SystemClock.elapsedRealtime()
@@ -170,45 +232,49 @@ internal class StreamRecovery(
                 val lUp = pair.firstOrNull { it.address.equals(leftMac, true) }?.connected == true
                 val rUp = pair.firstOrNull { it.address.equals(rightMac, true) }?.connected == true
                 when {
-                    !lUp && rUp -> "왼쪽"
-                    lUp && !rUp -> "오른쪽"
+                    !lUp && rUp -> AppLocale.tr("왼쪽", "Left", context)
+                    lUp && !rUp -> AppLocale.tr("오른쪽", "Right", context)
                     else -> null
                 }
             }
             status = when {
-                !hasDiagnostics() -> "진단 권한 필요"
-                disconnectedSide != null -> "$disconnectedSide 미연결 · 수동 재연결 가능"
-                sides != null -> "한쪽 이어버드 미연결 · 수동 재연결 가능"
-                else -> "양쪽 이어버드 연결 대기 중"
+                unavailableServices != null -> serviceWarning()
+                !hasDiagnostics() -> AppLocale.tr("진단 권한 필요", "Diagnostics permission required", context)
+                disconnectedSide != null -> if (AppLocale.isKorean(context)) "$disconnectedSide 미연결 · 수동 재연결 가능" else "$disconnectedSide disconnected · manual reconnect available"
+                sides != null -> AppLocale.tr("한쪽 이어버드 미연결 · 수동 재연결 가능", "One earbud disconnected · manual reconnect available", context)
+                else -> AppLocale.tr("양쪽 이어버드 연결 대기 중", "Waiting for both earbuds to connect", context)
             }
             return
         }
-        val allowed = playing && !charging && enabled && hasDiagnostics()
+        val allowed = playing && !charging && hasDiagnostics()
         if (!allowed) {
             cancelDetection()
+            snapshot = null
             // Keep manual controls usable after a rapid reconnect, even with auto repair off.
-            if (!charging && (snapshot == null || knownPair == null) && hasDiagnostics() && audio.mode == AudioManager.MODE_NORMAL) {
+            if (!charging && knownPair == null && hasDiagnostics() && audio.mode == AudioManager.MODE_NORMAL) {
                 val wait = lastRead + 3000L - now
                 if (lastRead != 0L && wait > 0) {
                     worker.postDelayed(check, wait)
                 } else {
                     lastRead = now
-                    val (health, sides) = read(pair)
-                    if (health != null) snapshot = health
+                    val (_, sides) = read(pair)
                     if (sides != null) knownPair = sides
                 }
             }
             status = when {
-                !enabled -> "자동 복구 꺼짐"
-                !hasDiagnostics() -> "진단 권한 필요"
-                charging -> "충전 중"
-                policy.verifying -> "재생 시 양쪽 전송 재확인"
-                else -> "휴대폰 재생 대기 중"
+                unavailableServices != null -> serviceWarning()
+                !enabled -> AppLocale.tr("자동 복구 꺼짐", "Auto recovery off", context)
+                !hasDiagnostics() -> AppLocale.tr("진단 권한 필요", "Diagnostics permission required", context)
+                charging -> AppLocale.tr("충전 중", "Charging", context)
+                lateSide != null -> delayedJoinStatus()
+                policy.verifying -> AppLocale.tr("재생 시 양쪽 전송 재확인", "Will recheck stereo on playback", context)
+                else -> AppLocale.tr("휴대폰 재생 대기 중", "Waiting for phone playback", context)
             }
             return
         }
         if (!wasPlaying) {
             wasPlaying = true
+            status = AppLocale.tr("휴대폰 LE 오디오 전송 확인 중", "Checking phone LE Audio stream", context)
             nextCheck = now + 900
         }
         if (now < nextCheck) {
@@ -219,43 +285,42 @@ internal class StreamRecovery(
         lastRead = now
         val (health, sides) = read(pair)
         val time = SystemClock.elapsedRealtime()
-        if (!stillPlaying() || !enabled || BluetoothBridge.budCharging) {
+        if (!stillPlaying() || BluetoothBridge.budCharging) {
+            snapshot = null
+            status = AppLocale.tr("휴대폰 재생 대기 중", "Waiting for phone playback", context)
             cancelDetection()
             return
         }
-        if (health != null) snapshot = health
+        snapshot = health
         if (sides != null) knownPair = sides
+        if (health?.stereo == true) unavailableServices = null
         val missing = health?.missing
-        val verifying = policy.verifying
-        val target = policy.observe(time, health)
+        val target = policy.observe(time, health.takeIf { enabled })
         val alreadyTried = missing != null && policy.alreadyTried(missing)
         val elapsed = time - prefs.getLong("stream_attempt", -90000L)
         val coolingDown = elapsed in 0L..89999L
         status = when {
-            health == null -> "연결 상태 확인 대기 중"
-            health.stereo -> if (verifying) "양쪽 연결 복구 완료" else "양쪽 연결 정상"
-            missing == null -> "휴대폰 재생 대기 중"
-            alreadyTried -> "한쪽 소리 끊김 지속 · 수동 재연결 가능"
-            !associated(missing) -> "한쪽 소리 끊김 감지 · 기기 연동 필요"
-            coolingDown -> "연속 재연결 방지 중"
-            else -> "한쪽 소리 끊김 확인 중"
+            unavailableServices != null -> serviceWarning()
+            coolingOff() -> AppLocale.tr("블루투스 응답 지연 · 자동 복구 대기 중", "Bluetooth response delayed · auto recovery paused", context)
+            health == null -> AppLocale.tr("연결 상태 확인 대기 중", "Waiting to verify link state", context)
+            health.stereo && lateSide != null -> delayedJoinStatus()
+            health.stereo -> AppLocale.tr("휴대폰에서 양쪽 전송 중", "Phone streaming stereo", context)
+            health.detachedProfile != null -> if (AppLocale.isKorean(context)) "${health.missingSide} LE 오디오 연결 끊김 · 재연결 필요" else "${health.missingSide} LE Audio detached · reconnect needed"
+            health.absentLink != null -> if (AppLocale.isKorean(context)) "${health.missingSide} LE 오디오 자동 연결 대기 중" else "Waiting for ${health.missingSide} LE Audio auto-connect"
+            missing == null -> AppLocale.tr("LE 오디오 전송 미확인", "LE Audio stream unconfirmed", context)
+            !enabled -> if (AppLocale.isKorean(context)) "${health.missingSide} 전송 없음 · 자동 복구 꺼짐" else "${health.missingSide} not streaming · auto recovery off"
+            alreadyTried -> AppLocale.tr("한쪽 소리 끊김 지속 · 수동 재연결 가능", "One-sided dropout persists · manual reconnect available", context)
+            !associated(missing) -> AppLocale.tr("한쪽 소리 끊김 감지 · 기기 연동 필요", "One-sided dropout detected · association needed", context)
+            coolingDown -> AppLocale.tr("연속 재연결 방지 중", "Preventing repeated reconnects", context)
+            else -> AppLocale.tr("한쪽 소리 끊김 확인 중", "Confirming one-sided dropout", context)
         }
-        if (target != null && !coolingDown && health?.absentLink == target) {
-            val bud = devices.singleOrNull { it.address == target } ?: return
-            policy.markAttempted(target)
-            prefs.edit().putLong("stream_attempt", time).apply()
-            status = "끊어진 이어버드 연결 복구 중"
-            Log.i(TAG, "Missing native LE link, requesting only ${target.takeLast(5)}")
-            connectMissing(bud)
-            nextCheck = time + 6000
-            worker.postDelayed(check, 6000)
-            return
-        }
-        if (target != null && !coolingDown && associated(target) && supported()) {
+        if (target != null && unavailableServices == null && !coolingDown && associated(target) && supported()) {
             if (reconnect(target, true)) return
         }
         // Fast confirmation on a mismatch. Avoid frequent system dumps in steady playback.
         val delay = when {
+            policy.recheckSetup(health) -> 1500L
+            health?.detachedProfile != null || health?.absentLink != null || !enabled || unavailableServices != null -> 30000L
             health?.stereo == true && policy.verifying -> 4000L
             missing != null && coolingDown && !alreadyTried -> (90000L - elapsed).coerceIn(1000L, 30000L)
             missing != null && !alreadyTried && target == null -> 2000L
@@ -272,7 +337,38 @@ internal class StreamRecovery(
         worker.post { done(runCatching { reconnect(address, false) }.getOrDefault(false)) }
     }
 
-    private fun reconnect(address: String, automatic: Boolean): Boolean {
+    private fun delayedJoinStatus(): String {
+        val side = if (lateSide == "L") AppLocale.tr("왼쪽", "Left", context) else AppLocale.tr("오른쪽", "Right", context)
+        return if (AppLocale.isKorean(context)) "$side 연결 지연 이력 · 한쪽만 들리면 양쪽 재연결"
+        else "$side joined late · reconnect both if one side is silent"
+    }
+
+    fun manualPair(command: String, done: (String) -> Unit) {
+        val submitted = SystemClock.elapsedRealtime()
+        worker.post {
+            val result = runCatching {
+                val sides = pairAddresses()
+                when {
+                    audio.isMusicActive -> "ERR:" + AppLocale.tr("먼저 휴대폰 재생을 멈춰 주세요.", "Pause phone playback first.", context)
+                    !confirmedPair(command, sides, current.map { it.address }) ||
+                        SystemClock.elapsedRealtime() - submitted > 4000 ->
+                        "ERR:" + AppLocale.tr("양쪽 연결 상태를 다시 확인해 주세요.", "Please recheck both earbuds' connection.", context)
+                    reconnect(checkNotNull(sides).first, automatic = false, both = true) ->
+                        "OK:" + AppLocale.tr("휴대폰에서 양쪽 재연결을 요청했습니다.", "Requested phone to reconnect both earbuds.", context)
+                    else -> "ERR:" + AppLocale.tr("통화, 충전 및 양쪽 기기 연동 상태를 확인하세요.", "Check call state, charging, and both associations.", context)
+                }
+            }.getOrDefault("ERR:" + AppLocale.tr("양쪽 재연결을 요청하지 못했습니다.", "Could not request pair reconnection.", context))
+            done(result)
+        }
+    }
+
+    private fun serviceWarning(): String {
+        val side = if (unavailableServices == knownPair?.first) AppLocale.tr("왼쪽", "Left", context) else AppLocale.tr("오른쪽", "Right", context)
+        return if (AppLocale.isKorean(context)) "$side LE 오디오 서비스 없음 · 양쪽을 케이스에 넣고 10초 뒤 다시 착용하세요"
+        else "$side missing LE Audio service · place both buds in case for 10s, then wear again"
+    }
+
+    private fun reconnect(address: String, automatic: Boolean, both: Boolean = false): Boolean {
         val le = profile ?: return false
         val device = current.singleOrNull { it.address.equals(address, true) } ?: return false
         if (busy || audio.mode != AudioManager.MODE_NORMAL || BluetoothBridge.budCharging ||
@@ -282,26 +378,34 @@ internal class StreamRecovery(
         if (automatic && (!enabled || !audio.isMusicActive ||
                 current.any { le.getConnectionState(it) != BluetoothProfile.STATE_CONNECTED })
         ) return false
+        // Explicit pair recovery is for a silent channel despite two connected profiles.
+        // Leave detached profiles on the existing service discovery path.
+        if (both && (automatic || unavailableServices != null || audio.isMusicActive ||
+                current.size != 2 || current.any { !associated(it.address) ||
+                    le.getConnectionState(it) != BluetoothProfile.STATE_CONNECTED })
+        ) return false
         prefs.edit().putLong("stream_attempt", SystemClock.elapsedRealtime()).apply()
         val initialState = runCatching { le.getConnectionState(device) }.getOrNull()
         // When a bud is stuck in DISCONNECTED/CONNECTING (e.g. CONNECTED_AUTOCONNECT_GETTING_READY
         // 0x80 or CONNECTING_BY_USER 0x50), Android's AddToBackgroundConnectCheckGroupConnected
         // immediately re-opens GATT on the same dead ACL if the sibling bud keeps the group active.
         // Drop both buds briefly so the group leaves connected state and flushes the zombie ACL.
-        val resetGroup = !automatic && initialState != BluetoothProfile.STATE_CONNECTED &&
-            current.all { associated(it.address) }
+        val resetGroup = both || (!automatic &&
+            (initialState != BluetoothProfile.STATE_CONNECTED || snapshot?.detachedProfile == address ||
+                snapshot?.absentLink == address) &&
+            current.all { associated(it.address) })
         val siblings = current.filterNot { it.address.equals(address, true) }
         val targets = if (resetGroup) listOf(device) + siblings else listOf(device)
         if (!resetGroup) {
             val code = request(device, "disconnect")
             Log.i(TAG, "Profile disconnect requested automatic=$automatic bud=${device.address.takeLast(5)} state=$initialState result=$code")
             if (code != 0) {
-                status = "재연결 요청 실패 · 수동 재연결 가능"
+                status = AppLocale.tr("재연결 요청 실패 · 수동 재연결 가능", "Reconnect request failed · manual reconnect available", context)
                 return false
             }
             policy.markAttempted(address)
             busy = true
-            status = "이어버드 재연결 중"
+            status = AppLocale.tr("이어버드 재연결 중", "Reconnecting earbud", context)
             cancelDetection()
             val deadline = SystemClock.elapsedRealtime() + 4500
             worker.postDelayed(object : Runnable {
@@ -313,7 +417,8 @@ internal class StreamRecovery(
                     }
                     val result = request(device, "connect")
                     Log.i(TAG, "Profile connect requested bud=${device.address.takeLast(5)} result=$result")
-                    status = if (result == 0) "재생 시 양쪽 전송 재확인" else "재연결 실패 · 블루투스 설정 확인"
+                    status = if (result == 0) AppLocale.tr("재생 시 양쪽 전송 재확인", "Will recheck stereo on playback", context)
+                    else AppLocale.tr("재연결 실패 · 블루투스 설정 확인", "Reconnect failed · check Bluetooth settings", context)
                     worker.postDelayed({
                         busy = false
                         refresh()
@@ -323,21 +428,45 @@ internal class StreamRecovery(
             return true
         }
 
-        // Full recovery for a bud stuck in DISCONNECTED/CONNECTING (e.g. GATT_DATABASE_OUT_OF_SYNC
+        // Manual group recovery for a bud stuck in DISCONNECTED/CONNECTING (e.g. GATT_DATABASE_OUT_OF_SYNC
         // -> 0x50/0x70/0x80):
-        // 1. Call BluetoothGatt.refresh() + discoverServices() to repair Android's on-disk GATT cache.
-        // 2. Disconnect both buds, settle, then reconnect both.
-        // 3. If the Android native LeAudio client still holds a leaked conn_id, instruct the user
-        //    to toggle Bluetooth OFF/ON once (which now succeeds cleanly thanks to the refreshed cache).
+        // Rediscovery can still return a control-only database. Never infer
+        // that either audio stream recovered from a GATT or Java result.
         policy.markAttempted(address)
         busy = true
-        status = "GATT 캐시 복구 및 재연결 중"
+        snapshot = null
+        status = if (both) AppLocale.tr("휴대폰 양쪽 재연결 중", "Reconnecting both earbuds on phone", context)
+        else AppLocale.tr("LE 오디오 서비스 확인 및 양쪽 재연결 중", "Checking LE Audio services and reconnecting both", context)
         cancelDetection()
-        refreshGattCache(device) { refreshed ->
-            Log.i(TAG, "GATT cache refresh bud=${device.address.takeLast(5)} ok=$refreshed")
+        fun resumeGroup(available: Boolean?): Boolean {
+            if (current.toSet() != targets.toSet() || le !== profile ||
+                audio.mode != AudioManager.MODE_NORMAL || BluetoothBridge.budCharging ||
+                (both && audio.isMusicActive)) {
+                busy = false
+                refresh()
+                return false
+            }
+            if (available == false) {
+                // An otherwise valid discovery without ASCS/PACS cannot carry
+                // audio. Resetting the working ear only interrupts playback.
+                unavailableServices = address
+                status = serviceWarning()
+                busy = false
+                refresh()
+                return false
+            }
+            unavailableServices = null
+            var accepted = false
             for (bud in siblings + device) {
                 val code = request(bud, "disconnect")
+                if (code == 0) accepted = true
                 Log.i(TAG, "Group reset disconnect bud=${bud.address.takeLast(5)} result=$code")
+            }
+            if (both && !accepted) {
+                busy = false
+                status = AppLocale.tr("양쪽 재연결 요청 실패", "Pair reconnect request failed", context)
+                refresh()
+                return false
             }
             val deadline = SystemClock.elapsedRealtime() + 4500
             worker.postDelayed(object : Runnable {
@@ -357,13 +486,13 @@ internal class StreamRecovery(
                             if (result != 0) ok = false
                         }
                         worker.postDelayed({
-                            val stuckAfter = runCatching { le.getConnectionState(device) }.getOrNull() !=
-                                BluetoothProfile.STATE_CONNECTED
+                            val stuckAfter = targets.any {
+                                runCatching { le.getConnectionState(it) }.getOrNull() != BluetoothProfile.STATE_CONNECTED
+                            }
                             status = when {
-                                !ok -> "재연결 실패 · 블루투스 설정 확인"
-                                stuckAfter && refreshed -> "GATT 캐시 복구 완료 · 블루투스를 껐다 켜 주세요"
-                                stuckAfter -> "재연결 대기 중 · 안 붙으면 블루투스를 껐다 켜 주세요"
-                                else -> "재생 시 양쪽 전송 재확인"
+                                !ok -> AppLocale.tr("재연결 실패 · 블루투스 설정 확인", "Reconnect failed · check Bluetooth settings", context)
+                                stuckAfter -> AppLocale.tr("양쪽 LE 오디오 연결 미확인", "Both LE Audio links unconfirmed", context)
+                                else -> AppLocale.tr("재생 시 양쪽 전송 재확인", "Will recheck stereo on playback", context)
                             }
                             busy = false
                             refresh()
@@ -371,14 +500,21 @@ internal class StreamRecovery(
                     }, 800)
                 }
             }, 250)
+            return true
+        }
+        // Keep the existing service database. Only a detached profile needs a GATT probe.
+        if (both) return resumeGroup(null)
+        refreshGattCache(device) { available ->
+            Log.i(TAG, "GATT mandatory services available=$available")
+            resumeGroup(available)
         }
         return true
     }
 
-    private fun refreshGattCache(device: BluetoothDevice, done: (Boolean) -> Unit) {
+    private fun refreshGattCache(device: BluetoothDevice, done: (Boolean?) -> Unit) {
         var finished = false
         var gattRef: BluetoothGatt? = null
-        val finish: (Boolean) -> Unit = { ok ->
+        val finish: (Boolean?) -> Unit = { ok ->
             if (!finished) {
                 finished = true
                 runCatching { gattRef?.close() }
@@ -386,7 +522,7 @@ internal class StreamRecovery(
                 done(ok)
             }
         }
-        val guard = Runnable { finish(false) }
+        val guard = Runnable { finish(null) }
         worker.postDelayed(guard, 4500)
         gattRef = runCatching {
             device.connectGatt(context, false, object : BluetoothGattCallback() {
@@ -397,15 +533,16 @@ internal class StreamRecovery(
                             val ok = runCatching {
                                 BluetoothGatt::class.java.getMethod("refresh").invoke(g) as? Boolean ?: false
                             }.getOrDefault(false)
+                            Log.i(TAG, "GATT refresh accepted=$ok")
                             worker.postDelayed({
                                 if (!finished && !runCatching { g.discoverServices() }.getOrDefault(false)) {
                                     worker.removeCallbacks(guard)
-                                    finish(ok)
+                                    finish(null)
                                 }
                             }, 400)
                         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                             worker.removeCallbacks(guard)
-                            finish(false)
+                            finish(null)
                         }
                     }
                 }
@@ -413,14 +550,17 @@ internal class StreamRecovery(
                 override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
                     worker.post {
                         worker.removeCallbacks(guard)
-                        finish(status == BluetoothGatt.GATT_SUCCESS && g.services.isNotEmpty())
+                        if (finished) return@post
+                        val services = g.services.map { it.uuid }.toSet()
+                        finish(if (status == BluetoothGatt.GATT_SUCCESS && services.isNotEmpty())
+                            hasLeAudioServices(services) else null)
                     }
                 }
             }, BluetoothDevice.TRANSPORT_LE)
         }.getOrNull()
         if (gattRef == null) {
             worker.removeCallbacks(guard)
-            finish(false)
+            finish(null)
         }
     }
 }

@@ -131,8 +131,20 @@ object BluetoothBridge {
             getLockedPlaybackMac(headset).equals(lost.target, true)
     }
     @Volatile private var wakePending: Boolean = false
+    @Volatile private var leBridgeDirty: Boolean = false
     @Volatile private var appInForeground: Boolean = true
     @Volatile private var activityDestroying = false
+
+    fun markLeBridgeDirty() {
+        leBridgeDirty = true
+    }
+
+    @JvmStatic
+    fun takeLeBridgeDirty(): Boolean {
+        if (!leBridgeDirty) return false
+        leBridgeDirty = false
+        return true
+    }
 
     @JvmStatic
     fun isActivityDestroying(): Boolean = activityDestroying
@@ -257,10 +269,25 @@ object BluetoothBridge {
     fun init(context: Context) {
         activityDestroying = false
         appContext = context.applicationContext
+        AppLocale.init(context.applicationContext)
         runCatching { adapter()?.getProfileProxy(context.applicationContext, a2dpListener, BluetoothProfile.A2DP) }
         ShizukuCodec.init(context.applicationContext) { wakeReader() }
         // Migrate the previous dual-link experiment. The phone address is no longer needed.
         context.deleteFile("xm4_local_bt")
+    }
+
+    @JvmStatic
+    fun isSystemKorean(): Boolean = AppLocale.isSystemKorean(appContext)
+
+    @JvmStatic
+    fun getLanguagePref(): String = AppLocale.getPref(appContext)
+
+    @JvmStatic
+    fun setLanguagePref(pref: String) {
+        AppLocale.setPref(appContext, pref)
+        if (Build.VERSION.SDK_INT >= 33) {
+            EarbudLinkReceiver.streams()?.refreshStatusLanguage()
+        }
     }
 
     @JvmStatic
@@ -269,15 +296,18 @@ object BluetoothBridge {
 
     @JvmStatic
     fun setShizukuEnabled(enabled: Boolean): String =
-        appContext?.let { ShizukuCodec.setUserEnabled(it, enabled) } ?: "ERR:앱을 다시 열어 주세요."
+        appContext?.let { ShizukuCodec.setUserEnabled(it, enabled) }
+            ?: ("ERR:" + AppLocale.tr("앱을 다시 열어 주세요.", "Please reopen the app.", appContext))
 
     @JvmStatic
     fun requestShizukuPermission(): String =
-        appContext?.let { ShizukuCodec.requestPermission(it) } ?: "ERR:앱을 다시 열어 주세요."
+        appContext?.let { ShizukuCodec.requestPermission(it) }
+            ?: ("ERR:" + AppLocale.tr("앱을 다시 열어 주세요.", "Please reopen the app.", appContext))
 
     @JvmStatic
     fun applyXm4Codec75ms(enabled: Boolean): String =
-        appContext?.let { ShizukuCodec.applyXm4Codec75ms(it, enabled) } ?: "ERR:앱을 다시 열어 주세요."
+        appContext?.let { ShizukuCodec.applyXm4Codec75ms(it, enabled) }
+            ?: ("ERR:" + AppLocale.tr("앱을 다시 열어 주세요.", "Please reopen the app.", appContext))
 
     @JvmStatic
     fun takeOpenStreamRecovery(): Boolean = MainActivity.takeOpenRecoveryRequest()
@@ -286,12 +316,20 @@ object BluetoothBridge {
     fun xm6SpeakerRoute(): Boolean =
         Build.VERSION.SDK_INT >= 33 && EarbudLinkReceiver.streams()?.speakerRoute == true
 
+    // The connection tab redraws often. Only read the existing monitor's
+    // volatile status here, never run a dump or query the companion service.
+    @JvmStatic
+    fun xm6StreamStatus(): String = if (Build.VERSION.SDK_INT >= 33) {
+        EarbudLinkReceiver.streams()?.status.orEmpty()
+    } else ""
+
     @JvmStatic
     fun getStreamRecoveryState(): String =
         if (Build.VERSION.SDK_INT >= 33) {
-            appContext?.let { RecoverySettings.stateString(it) } ?: "0|0|0|0|0|||0|대기 중"
+            appContext?.let { RecoverySettings.stateString(it) }
+                ?: ("0|0|0|0|0|||0|" + AppLocale.tr("대기 중", "Waiting", appContext))
         } else {
-            "0|0|0|0|0|||0|Android 13 이상 지원"
+            "0|0|0|0|0|||0|" + AppLocale.tr("Android 13 이상 지원", "Requires Android 13+", appContext)
         }
 
     @JvmStatic
@@ -300,19 +338,21 @@ object BluetoothBridge {
 
     @JvmStatic
     fun associateStreamRecovery(): String {
-        if (Build.VERSION.SDK_INT < 33) return "ERR:Android 13 이상에서 지원합니다."
+        if (Build.VERSION.SDK_INT < 33) return "ERR:" + AppLocale.tr("Android 13 이상에서 지원합니다.", "Requires Android 13 or higher.", appContext)
         val out = java.util.concurrent.CompletableFuture<String>()
         MainActivity.associateStreamRecovery { out.complete(it) }
-        return runCatching { out.get(90, TimeUnit.SECONDS) }.getOrElse { "ERR:연동 시간이 초과되었습니다." }
+        return runCatching { out.get(90, TimeUnit.SECONDS) }
+            .getOrElse { "ERR:" + AppLocale.tr("연동 시간이 초과되었습니다.", "Association timed out.", appContext) }
     }
 
     @JvmStatic
     fun reconnectStreamBud(mac: String): String {
-        if (Build.VERSION.SDK_INT < 33) return "ERR:Android 13 이상에서 지원합니다."
-        val ctx = appContext ?: return "ERR:앱을 다시 열어 주세요."
+        if (Build.VERSION.SDK_INT < 33) return "ERR:" + AppLocale.tr("Android 13 이상에서 지원합니다.", "Requires Android 13 or higher.", appContext)
+        val ctx = appContext ?: return "ERR:" + AppLocale.tr("앱을 다시 열어 주세요.", "Please reopen the app.")
         val out = java.util.concurrent.CompletableFuture<String>()
         RecoverySettings.manualReconnect(ctx, mac) { out.complete(it) }
-        return runCatching { out.get(15, TimeUnit.SECONDS) }.getOrElse { "ERR:재연결 요청 시간이 초과되었습니다." }
+        return runCatching { out.get(15, TimeUnit.SECONDS) }
+            .getOrElse { "ERR:" + AppLocale.tr("재연결 요청 시간이 초과되었습니다.", "Reconnection request timed out.", ctx) }
     }
 
     @JvmStatic
@@ -666,16 +706,6 @@ object BluetoothBridge {
         resolvedXm4LeBuds(bt).size == 2
     }.getOrDefault(false)
 
-    @JvmStatic
-    @SuppressLint("MissingPermission")
-    fun canRediscoverXm4(right: String, left: String): Boolean = runCatching {
-        val ctx = appContext ?: return false
-        val pair = resolvedXm4LeBuds(adapter() ?: return false, ctx).toMap()
-        pair["R"]?.address.equals(right, true) && pair["L"]?.address.equals(left, true) &&
-            pair.values.all { EarbudLinkReceiver.leDisconnected(it) } &&
-            !Xm4Live.routed(ctx, pair.values.toList())
-    }.getOrDefault(false)
-
     // Verified on Galaxy S25 Edge + WF-1000XM4 2.3.1: chaining _L.createBond(TRANSPORT_LE)
     // immediately on _R's BOND_BONDED starts _L bonding before CsisActiveObserverSet triggers
     // SMP_SIRK_DEVICE_INVALID, placing both buds in the same CSIP stereo group cleanly.
@@ -839,8 +869,24 @@ object BluetoothBridge {
         else -> Xm4Join.CONNECT_CLASSIC
     }
 
-    internal fun retryXm4Discovery(allowed: Boolean, elapsedMs: Long, sawLiveBud: Boolean, bothDown: Boolean) =
-        allowed && elapsedMs >= 10_000L && !sawLiveBud && bothDown
+    internal fun xm4BothNotConnected(anyConnected: Boolean, routed: Boolean) =
+        !anyConnected && !routed
+
+    internal fun retryXm4Discovery(allowed: Boolean, elapsedMs: Long, sawLiveBud: Boolean, bothNotConnected: Boolean) =
+        allowed && elapsedMs >= 3_500L && !sawLiveBud && bothNotConnected
+
+    internal fun shouldWaitBeforeDroppingClassic(a2dpConnecting: Boolean, elapsedMs: Long): Boolean =
+        a2dpConnecting && elapsedMs < 3_500L
+
+    internal fun xm4ClassicBlocking(
+        classicUp: Boolean,
+        classicAcl: Boolean,
+        allowRetry: Boolean,
+        elapsedMs: Long
+    ): Boolean = classicUp || (classicAcl && elapsedMs < if (allowRetry) 1_200L else 1_000L)
+
+    internal fun retryXm4SplitBrain(allowed: Boolean, elapsedMs: Long, liveCount: Int) =
+        allowed && elapsedMs >= 6_000L && liveCount == 1
 
     internal fun shouldIssueXm4Request(
         next: Xm4Join,
@@ -859,23 +905,33 @@ object BluetoothBridge {
     @JvmStatic
     @SuppressLint("MissingPermission")
     fun selectXm4Route(mac: String, le: Boolean, prepare: Boolean, allowRetry: Boolean): String {
-        val ctx = appContext ?: return "앱을 다시 열어 주세요."
-        val bt = adapter() ?: return "블루투스를 켜 주세요."
-        if (Build.VERSION.SDK_INT < 37) return "블루투스 설정에서 연결할 기기를 선택하세요."
+        val ctx = appContext ?: return AppLocale.tr("앱을 다시 열어 주세요.", "Please reopen the app.")
+        val bt = adapter() ?: return AppLocale.tr("블루투스를 켜 주세요.", "Please turn on Bluetooth.", ctx)
+        if (Build.VERSION.SDK_INT < 37) return AppLocale.tr("블루투스 설정에서 연결할 기기를 선택하세요.", "Select the device in Bluetooth settings.", ctx)
         return try {
             val classic = bt.bondedDevices.singleOrNull {
                 it.address.equals(mac, true) && normalizeSonyName(resolvedDeviceName(it)).equals("WF-1000XM4", true)
-            } ?: return "WF-1000XM4를 먼저 등록하세요."
+            } ?: return AppLocale.tr("WF-1000XM4를 먼저 등록하세요.", "Please pair WF-1000XM4 first.", ctx)
             val resolvedBuds = resolvedXm4LeBuds(bt, ctx)
             val buds = resolvedBuds.map { it.second }
             if (le && buds.size != 2) {
                 return if (resolvedBuds.any { it.first == "R" }) {
-                    "블루투스 설정에서 WF-1000XM4(LE Audio)_L을 등록하세요. 계속 실패하면 블루투스를 껐다 켠 뒤 다시 시도하세요."
+                    AppLocale.tr(
+                        "블루투스 설정에서 WF-1000XM4(LE Audio)_L을 등록하세요. 계속 실패하면 블루투스를 껐다 켠 뒤 다시 시도하세요.",
+                        "Pair WF-1000XM4(LE Audio)_L in Bluetooth settings. If it keeps failing, toggle Bluetooth off/on and retry.",
+                        ctx
+                    )
                 } else {
-                    "블루투스 설정에서 WF-1000XM4(LE Audio)_R을 먼저 등록한 뒤 _L을 등록하세요."
+                    AppLocale.tr(
+                        "블루투스 설정에서 WF-1000XM4(LE Audio)_R을 먼저 등록한 뒤 _L을 등록하세요.",
+                        "Pair WF-1000XM4(LE Audio)_R first, then _L, in Bluetooth settings.",
+                        ctx
+                    )
                 }
             }
             fun classicUp() = a2dp?.connectedDevices?.contains(classic) == true
+            fun classicA2dpConnecting() =
+                a2dp?.getConnectionState(classic) == BluetoothProfile.STATE_CONNECTING
             fun liveBuds() = buds.filter { EarbudLinkReceiver.leConnected(it) }
             fun leDown() = buds.all { EarbudLinkReceiver.leDisconnected(it) } && !Xm4Live.routed(ctx, buds)
             fun ready() = if (le) liveBuds().size == 2 && !classicUp() &&
@@ -897,11 +953,28 @@ object BluetoothBridge {
                 }.map { resolvedDeviceName(it, ctx).ifEmpty { it.address } to it.address }
                 MainActivity.approveRoute(missing)?.let { return it }
                 if (le && liveBuds().isNotEmpty()) return ""
+                // When both LE buds are already bonded and Classic is idle on this phone,
+                // try direct bonded LE first before touching Classic (avoids Classic A2DP
+                // toast/bounce when earbuds are idle; falls back via XM4_LE_UNREACHABLE
+                // if another host holds them or LE mode is off).
+                if (le && allowRetry && !classicUp() && !isDeviceConnected(classic)) {
+                    return ""
+                }
                 // A2DP may be rejected while another host streams LE. Bring up
                 // the Classic profiles for MDR, but don't require A2DP for RFCOMM.
+                // Poll instead of sleeping blindly so we beat Sound Connect to ch.9.
                 if (le && !classicUp()) {
                     request(classic, "connect")
-                    Thread.sleep(1800)
+                    var waitedMs = 0
+                    while (waitedMs < 1800) {
+                        if (liveBuds().isNotEmpty()) return ""
+                        if (classicUp() || (waitedMs >= 300 && isDeviceConnected(classic))) {
+                            Thread.sleep(250)
+                            break
+                        }
+                        Thread.sleep(150)
+                        waitedMs += 150
+                    }
                     return if (liveBuds().isEmpty()) "MODE" else ""
                 }
                 if (!le) {
@@ -917,7 +990,7 @@ object BluetoothBridge {
                             stable = if (leDown()) stable + 1 else 0
                             if (stable >= 4) break
                         }
-                        if (stable < 4) return "양쪽 LE 오디오 연결이 종료되지 않아 전환을 중단했습니다."
+                        if (stable < 4) return AppLocale.tr("양쪽 LE 오디오 연결이 종료되지 않아 전환을 중단했습니다.", "Stopped switching because both LE Audio links did not disconnect.", ctx)
                     }
                 }
                 // The mode command requires a temporary Classic control path.
@@ -931,7 +1004,7 @@ object BluetoothBridge {
                         }
                         Thread.sleep(250)
                     }
-                    return "일반 블루투스 제어 연결을 열지 못했습니다."
+                    return AppLocale.tr("일반 블루투스 제어 연결을 열지 못했습니다.", "Could not open Classic Bluetooth control connection.", ctx)
                 }
                 return "MODE"
             }
@@ -947,40 +1020,73 @@ object BluetoothBridge {
                 var lastRequest: Xm4Join? = null
                 var lastRequestMs = 0L
                 var firstJoinMs: Long? = null
+                var classicDropRequestedMs: Long? = null
+                var loggedA2dpWait = false
                 val startedMs = SystemClock.elapsedRealtime()
                 var sawLiveBud = liveBuds().isNotEmpty()
                 val deadlineMs = SystemClock.elapsedRealtime() + 24_000L
                 while (SystemClock.elapsedRealtime() < deadlineMs) {
                     val now = SystemClock.elapsedRealtime()
+                    val a2dpConnecting = le && classicA2dpConnecting()
                     val next = if (le) {
                         val left = EarbudLinkReceiver.leConnected(requireNotNull(budL))
                         val right = EarbudLinkReceiver.leConnected(requireNotNull(budR))
                         sawLiveBud = sawLiveBud || left || right
                         nextXm4Join(
-                            classicUp() || (isDeviceConnected(classic) && (allowRetry || now - startedMs < 2500)),
+                            xm4ClassicBlocking(
+                                classicUp() || a2dpConnecting,
+                                isDeviceConnected(classic),
+                                allowRetry,
+                                now - startedMs
+                            ),
                             left, right
                         )
                     } else {
                         nextXm4ClassicJoin(liveBuds().isNotEmpty(), leDown(), classicUp())
                     }
                     if (le) {
-                        if (allowRetry && !sawLiveBud && firstJoinMs == null &&
-                            next == Xm4Join.DROP_CLASSIC && now - startedMs >= 2500 && leDown()) {
+                        if (next == Xm4Join.DROP_CLASSIC) {
+                            // Reset LE join timeout if Classic bounced mid-attempt so split-brain
+                            // recovery never kills buds immediately after dropping Classic.
+                            firstJoinMs = null
+                        }
+                        if (allowRetry && !sawLiveBud && firstJoinMs == null && !a2dpConnecting &&
+                            next == Xm4Join.DROP_CLASSIC && classicDropRequestedMs != null &&
+                            now - classicDropRequestedMs >= 2500 && leDown()) {
                             Log.i(TAG, "XM4 Classic link persisted after profile disconnect")
-                            Xm4LowLatency.release(ctx, "classic_persisted")
                             return "XM4_LE_UNREACHABLE"
                         }
                         if (next == Xm4Join.CONNECT_RIGHT || next == Xm4Join.CONNECT_LEFT) {
                             val start = firstJoinMs ?: now.also { firstJoinMs = it }
-                            if (retryXm4Discovery(allowRetry, now - start, sawLiveBud, leDown())) {
+                            val currentLive = liveBuds()
+                            val bothNotConnected = xm4BothNotConnected(
+                                currentLive.isNotEmpty(),
+                                Xm4Live.routed(ctx, buds)
+                            )
+                            val splitBrain = retryXm4SplitBrain(allowRetry, now - start, currentLive.size)
+                            if (splitBrain || retryXm4Discovery(allowRetry, now - start, sawLiveBud, bothNotConnected)) {
                                 Log.i(
                                     TAG,
-                                    "XM4 LE unreachable after ${now - start}ms " +
+                                    "XM4 LE unreachable (split=$splitBrain) after ${now - start}ms " +
                                         "L=${EarbudLinkReceiver.leConnected(requireNotNull(budL))} " +
                                         "R=${EarbudLinkReceiver.leConnected(requireNotNull(budR))} " +
+                                        "L_ing=${EarbudLinkReceiver.leConnecting(requireNotNull(budL))} " +
+                                        "R_ing=${EarbudLinkReceiver.leConnecting(requireNotNull(budR))} " +
                                         "classic=${classicUp()}"
                                 )
-                                Xm4LowLatency.release(ctx, "xm4_unreachable")
+                                // Cancel pending connect attempts (and release lone bud on split-brain)
+                                // before reopening Classic to pull the other host.
+                                val toDrop = buds.filter {
+                                    EarbudLinkReceiver.leConnecting(it) ||
+                                        (splitBrain && EarbudLinkReceiver.leConnected(it))
+                                }
+                                toDrop.forEach { request(it, "disconnect") }
+                                if (splitBrain) {
+                                    repeat(14) {
+                                        if (liveBuds().isEmpty()) return "XM4_LE_UNREACHABLE"
+                                        Thread.sleep(150L)
+                                    }
+                                }
                                 return "XM4_LE_UNREACHABLE"
                             }
                         }
@@ -990,11 +1096,22 @@ object BluetoothBridge {
                         Xm4Join.CONNECT_RIGHT -> budR != null && EarbudLinkReceiver.leConnecting(budR)
                         else -> false
                     }
-                    if (shouldIssueXm4Request(next, lastRequest, now - lastRequestMs, targetConnecting)) {
+                    val deferClassicDrop = next == Xm4Join.DROP_CLASSIC &&
+                        shouldWaitBeforeDroppingClassic(a2dpConnecting, now - startedMs)
+                    if (deferClassicDrop && !loggedA2dpWait) {
+                        loggedA2dpWait = true
+                        Log.i(TAG, "XM4 waiting for Classic A2DP before disconnect")
+                    }
+                    if (!deferClassicDrop &&
+                        shouldIssueXm4Request(next, lastRequest, now - lastRequestMs, targetConnecting)
+                    ) {
                         lastRequest = next
                         lastRequestMs = now
                         when (next) {
-                            Xm4Join.DROP_CLASSIC -> request(classic, "disconnect")
+                            Xm4Join.DROP_CLASSIC -> {
+                                if (classicDropRequestedMs == null) classicDropRequestedMs = now
+                                request(classic, "disconnect")
+                            }
                             Xm4Join.CONNECT_LEFT -> request(requireNotNull(budL), "connect")
                             Xm4Join.CONNECT_RIGHT -> request(requireNotNull(budR), "connect")
                             Xm4Join.DROP_LE -> liveBuds().forEach { request(it, "disconnect") }
@@ -1013,15 +1130,23 @@ object BluetoothBridge {
                         "R=${budR?.let { EarbudLinkReceiver.leConnected(it) }}"
                 )
                 if (le && liveBuds().isEmpty()) Xm4LowLatency.release(ctx, "xm4_timeout")
-                return if (le && !sawLiveBud) "양쪽 이어버드가 응답하지 않습니다. PC 등 다른 기기의 LE 오디오 연결을 해제해 주세요."
-                else if (le) "LE 오디오 연결을 확인하지 못했습니다. LE 오디오 설정과 양쪽 등록을 확인하세요."
-                else "일반 블루투스 연결을 확인하지 못했습니다."
+                return if (le && !sawLiveBud) AppLocale.tr(
+                    "양쪽 이어버드가 응답하지 않습니다. PC 등 다른 기기의 LE 오디오 연결을 해제해 주세요.",
+                    "Both earbuds are unresponsive. Disconnect LE Audio on other devices (e.g. PC).",
+                    ctx
+                )
+                else if (le) AppLocale.tr(
+                    "LE 오디오 연결을 확인하지 못했습니다. LE 오디오 설정과 양쪽 등록을 확인하세요.",
+                    "Could not confirm LE Audio connection. Check LE Audio setting and both paired buds.",
+                    ctx
+                )
+                else AppLocale.tr("일반 블루투스 연결을 확인하지 못했습니다.", "Could not confirm Classic Bluetooth connection.", ctx)
             } finally {
                 releaseTransientAudioFocus(heldFocus)
             }
         } catch (e: Exception) {
             Log.w(TAG, "XM4 route failed", e)
-            "XM4 연결 전환에 실패했습니다. 다시 시도해 주세요."
+            AppLocale.tr("XM4 연결 전환에 실패했습니다. 다시 시도해 주세요.", "Failed to switch XM4 connection. Please try again.", ctx)
         }
     }
 
@@ -1044,7 +1169,7 @@ object BluetoothBridge {
     @SuppressLint("MissingPermission")
     fun connectWithExclude(mac: String, excludeMac: String): String {
         disconnect()
-        val bt = adapter() ?: return "ERR:블루투스 어댑터를 찾을 수 없습니다."
+        val bt = adapter() ?: return "ERR:" + AppLocale.tr("블루투스 어댑터를 찾을 수 없습니다.", "Bluetooth adapter not found.", appContext)
         return try {
             val primary = bt.getRemoteDevice(mac)
             try {
@@ -1068,8 +1193,11 @@ object BluetoothBridge {
             }
             // An unresponsive GATT endpoint can still report a connected audio profile.
             // Try the other bud first on failover, retaining the original as a fallback.
+            val failedLink = if (targetNorm == "WF-1000XM6" && Build.VERSION.SDK_INT >= 33)
+                EarbudLinkReceiver.streams()?.recentFailure() else null
             candidates.sortWith(
                 compareBy<BluetoothDevice> { excludeMac.isNotEmpty() && it.address.equals(excludeMac, ignoreCase = true) }
+                    .thenBy { it.address.equals(failedLink, ignoreCase = true) }
                     .thenByDescending { hasMdrUuid(it) }
                     .thenByDescending { isDeviceConnected(it) }
             )
@@ -1086,7 +1214,11 @@ object BluetoothBridge {
                 val classic = candidates.filter { it.type != BluetoothDevice.DEVICE_TYPE_LE }
                 val rf = tryRfcommAll(classic, retryV2 = true)
                 return rf.first?.let { "OK:$it" }
-                    ?: "ERR:제어 연결에 실패했습니다. Sony Sound Connect의 연결을 해제한 뒤 다시 시도하세요."
+                    ?: ("ERR:" + AppLocale.tr(
+                    "제어 연결에 실패했습니다. Sony Sound Connect의 연결을 해제한 뒤 다시 시도하세요.",
+                    "Control connection failed. Disconnect Sony Sound Connect and try again.",
+                    appContext
+                ))
             }
             val bleFirst = !classicXm6 && prefersBleFirst(candidates)
             Log.i(TAG, "Connecting to ${primary.name} candidates=${candidates.map { it.address }} exclude=$excludeMac bleFirst=$bleFirst")
@@ -1107,7 +1239,7 @@ object BluetoothBridge {
                 if (rf.first != null) {
                     return "OK:${rf.first}"
                 }
-                return "ERR:연결할 수 없습니다 (BLE: $lastBleErr)"
+                return if (AppLocale.isKorean(appContext)) "ERR:연결할 수 없습니다 (BLE: $lastBleErr)" else "ERR:Unable to connect (BLE: $lastBleErr)"
             } else {
                 // 1. Classic devices (e.g. WF-1000XM4): try RFCOMM first
                 val rf = tryRfcommAll(candidates)
@@ -1126,15 +1258,16 @@ object BluetoothBridge {
                     lastBleErr = err
                 }
                 return if (lastBleErr.isNotEmpty()) {
-                    "ERR:연결할 수 없습니다 (${rf.second} / BLE: $lastBleErr)"
+                    if (AppLocale.isKorean(appContext)) "ERR:연결할 수 없습니다 (${rf.second} / BLE: $lastBleErr)"
+            else "ERR:Unable to connect (${rf.second} / BLE: $lastBleErr)"
                 } else {
                     "ERR:${rf.second}"
                 }
             }
         } catch (se: SecurityException) {
-            "ERR:블루투스 권한(BLUETOOTH_CONNECT)이 필요합니다."
+            "ERR:" + AppLocale.tr("블루투스 권한(BLUETOOTH_CONNECT)이 필요합니다.", "Bluetooth permission (BLUETOOTH_CONNECT) is required.", appContext)
         } catch (t: Throwable) {
-            "ERR:${t.message ?: "연결 실패"}"
+            "ERR:${t.message ?: AppLocale.tr("연결 실패", "Connection failed", appContext)}"
         }
     }
 
@@ -1155,7 +1288,7 @@ object BluetoothBridge {
                     if (android.os.SystemClock.elapsedRealtime() - started > 6000) break
                     Thread.sleep(if (attempt == 1) 450L else 1200L)
                 }
-                synchronized(lock) { if (transportEpoch != epoch) return null to "연결 취소" }
+                synchronized(lock) { if (transportEpoch != epoch) return null to AppLocale.tr("연결 취소", "Connection cancelled", appContext) }
                 var candidate: BluetoothSocket? = null
                 try {
                     candidate = dev.createRfcommSocketToServiceRecord(uuid)
@@ -1163,7 +1296,7 @@ object BluetoothBridge {
                     synchronized(lock) {
                         if (transportEpoch != epoch) {
                             candidate.close()
-                            return null to "연결 취소"
+                            return null to AppLocale.tr("연결 취소", "Connection cancelled", appContext)
                         }
                         socket = candidate
                         connectedMac = dev.address
@@ -1178,7 +1311,7 @@ object BluetoothBridge {
                 }
             }
         }
-        return null to "RFCOMM 연결 실패"
+        return null to AppLocale.tr("RFCOMM 연결 실패", "RFCOMM connection failed", appContext)
     }
 
     private fun startRfcommReader(sock: BluetoothSocket) {
@@ -1212,7 +1345,7 @@ object BluetoothBridge {
 
     @SuppressLint("MissingPermission")
     private fun connectBleGatt(device: BluetoothDevice): String? {
-        val ctx = appContext ?: return "Context 미초기화"
+        val ctx = appContext ?: return AppLocale.tr("Context 미초기화", "Context not initialized")
         bleRxQueue.clear()
         gattMtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) 247 else 23
         gattConnected = false
@@ -1229,7 +1362,7 @@ object BluetoothBridge {
                     gattConnected = true
                     Log.i(TAG, "GATT connected to ${device.address}, discovering services")
                     if (!g.discoverServices()) {
-                        setupError.compareAndSet(null, "GATT 서비스 탐색 시작 실패")
+                        setupError.compareAndSet(null, AppLocale.tr("GATT 서비스 탐색 시작 실패", "Failed to start GATT service discovery", ctx))
                         readyLatch.countDown()
                     }
                 } else {
@@ -1246,7 +1379,7 @@ object BluetoothBridge {
                     writeLatch?.countDown()
                     mtuLatch.countDown()
                     if (readyLatch.count > 0) {
-                        setupError.compareAndSet(null, "GATT 연결 종료 (status=$status)")
+                        setupError.compareAndSet(null, if (AppLocale.isKorean(ctx)) "GATT 연결 종료 (status=$status)" else "GATT disconnected (status=$status)")
                         readyLatch.countDown()
                     }
                     wakeReader()
@@ -1265,13 +1398,13 @@ object BluetoothBridge {
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
                 if (activeCallback !== this) return
                 if (status != BluetoothGatt.GATT_SUCCESS) {
-                    setupError.compareAndSet(null, "GATT 서비스 탐색 실패 (status=$status)")
+                    setupError.compareAndSet(null, if (AppLocale.isKorean(ctx)) "GATT 서비스 탐색 실패 (status=$status)" else "GATT service discovery failed (status=$status)")
                     readyLatch.countDown()
                     return
                 }
                 val svc = g.getService(UUID_BLE_MDR_SERVICE)
                 if (svc == null) {
-                    setupError.compareAndSet(null, "Sony BLE MDR 서비스 없음")
+                    setupError.compareAndSet(null, AppLocale.tr("Sony BLE MDR 서비스 없음", "Sony BLE MDR service not found", ctx))
                     readyLatch.countDown()
                     return
                 }
@@ -1293,7 +1426,7 @@ object BluetoothBridge {
                     }
 
                 if (wChar == null || nChar == null) {
-                    setupError.compareAndSet(null, "BLE MDR 특성 누락")
+                    setupError.compareAndSet(null, AppLocale.tr("BLE MDR 특성 누락", "BLE MDR characteristic missing", ctx))
                     readyLatch.countDown()
                     return
                 }
@@ -1314,7 +1447,7 @@ object BluetoothBridge {
                     g.writeDescriptor(cccd)
                 }
                 if (!ok) {
-                    setupError.compareAndSet(null, "BLE 알림 구독 실패")
+                    setupError.compareAndSet(null, AppLocale.tr("BLE 알림 구독 실패", "Failed to subscribe to BLE notifications", ctx))
                     readyLatch.countDown()
                 }
             }
@@ -1326,7 +1459,7 @@ object BluetoothBridge {
             ) {
                 if (activeCallback !== this) return
                 if (status != BluetoothGatt.GATT_SUCCESS) {
-                    setupError.compareAndSet(null, "CCCD 쓰기 실패 (status=$status)")
+                    setupError.compareAndSet(null, if (AppLocale.isKorean(ctx)) "CCCD 쓰기 실패 (status=$status)" else "CCCD write failed (status=$status)")
                 }
                 readyLatch.countDown()
             }
@@ -1370,7 +1503,7 @@ object BluetoothBridge {
 
         activeCallback = callback
         val g = device.connectGatt(ctx, false, callback, BluetoothDevice.TRANSPORT_LE)
-            ?: return "connectGatt 실패"
+            ?: return AppLocale.tr("connectGatt 실패", "connectGatt failed", ctx)
         synchronized(lock) {
             gatt = g
         }
@@ -1384,7 +1517,7 @@ object BluetoothBridge {
         val err = setupError.get()
         if (!completed || err != null || !gattConnected || gattWriteChar == null) {
             disconnect()
-            return err ?: "BLE 연결 시간 초과"
+            return err ?: AppLocale.tr("BLE 연결 시간 초과", "BLE connection timed out", ctx)
         }
         // Best-effort MTU negotiation so 29-30B PERI_SET_EXTENDED_PARAM (0x3C) frames transmit cleanly in 1 write.
         try {

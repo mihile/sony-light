@@ -9,6 +9,32 @@ def adb(*args):
     return subprocess.check_output(["adb", *args], timeout=20).decode("utf8", "replace")
 
 
+def incident_event(line):
+    """Allowlist only event types and numeric flags. Do not echo device names or IDs."""
+    if "OnLeAudioDeviceSetStateTimeout:" in line and "target state: STREAMING" in line:
+        return "LE stream start timed out"
+    if "disconnectInvalidDevice:" in line and "No mandatory le audio services" in line:
+        return "LE required service missing (PACS or ASCS)"
+    if "SonyLight:" in line and "Android MDR action: MultipointForceSwitch" in line:
+        return "MDR force switch requested"
+    if "SonyLightStream:" in line:
+        match = re.search(r"ASE left=(true|false|null) right=(true|false|null) media=(true|false|null)", line)
+        if match:
+            return match[0]
+        if "Missing native LE link" in line:
+            return "App requested temporary GATT link"
+        if "GATT mandatory services available=" in line:
+            return "App verified ASCS and PACS" if line.endswith("=true") else "App could not verify ASCS and PACS"
+    if "LeAudioService:" in line:
+        match = re.search(r"Game mode changing from (true|false) to (true|false)", line)
+        if match:
+            return match[0]
+    if "SonyLight:" in line and "Playback lock flags:" in line:
+        match = re.search(r"active_index=(Some\(\d+\)|None), switch=(Some\((?:true|false)\)|None), handover=(Some\((?:true|false)\)|None)", line)
+        if match:
+            return "MDR " + match[0]
+
+
 def snapshot():
     # Only compare today's entries. Fast Pair history doesn't carry dates.
     day = adb("shell", "date", "+%m-%d").strip()
@@ -22,9 +48,13 @@ def snapshot():
         if m:
             rows.add(f"{m[1]} CIS {m[2]} {m[3]}")
     for line in adb("logcat", "-d", "-v", "threadtime", "-b", "main", "-b", "events",
-                    "-s", "SonyLight:I", "notification_enqueue:I", "MediaSessionService:I").splitlines():
+                    "-s", "SonyLight:I", "SonyLightStream:I", "bluetooth:E", "LeAudioService:I",
+                    "notification_enqueue:I", "MediaSessionService:I").splitlines():
         if not line.startswith(day + " "):
             continue
+        event = incident_event(line)
+        if event:
+            rows.add(f"{line[6:18]} {event}")
         m = re.search(r"XM6 PERI (3[79]/0[123]) value=Some\((\d+)\)", line)
         if m:
             rows.add(f"{line[6:18]} MDR {m[1]} value={m[2]}")

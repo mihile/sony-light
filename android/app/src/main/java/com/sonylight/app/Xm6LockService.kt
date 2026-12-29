@@ -80,14 +80,16 @@ class Xm6LockService : Service() {
         }
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(
-            CHANNEL, "XM6 재생 잠금", NotificationManager.IMPORTANCE_LOW
+            CHANNEL,
+            AppLocale.tr("XM6 재생 잠금", "XM6 Playback Lock", this),
+            NotificationManager.IMPORTANCE_LOW
         ))
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         startForeground(1006, Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("WF-1000XM6 재생 잠금 확인 중")
-            .setContentText("잠금이나 기기 제어를 해제하면 종료됩니다.")
+            .setContentTitle(AppLocale.tr("WF-1000XM6 재생 잠금 확인 중", "Monitoring WF-1000XM6 playback lock", this))
+            .setContentText(AppLocale.tr("잠금이나 기기 제어를 해제하면 종료됩니다.", "Stops when you unlock or release control.", this))
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).build())
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(screen, filter, RECEIVER_NOT_EXPORTED)

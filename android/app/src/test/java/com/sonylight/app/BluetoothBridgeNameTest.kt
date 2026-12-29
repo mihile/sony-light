@@ -6,11 +6,46 @@ import org.junit.Test
 class BluetoothBridgeNameTest {
     @Test
     fun discoveryRetryRequiresAFullFailedGroupAttempt() {
-        assertEquals(true, BluetoothBridge.retryXm4Discovery(true, 10100, false, true))
-        assertEquals(false, BluetoothBridge.retryXm4Discovery(true, 9999, false, true))
-        assertEquals(false, BluetoothBridge.retryXm4Discovery(true, 10100, true, true))
-        assertEquals(false, BluetoothBridge.retryXm4Discovery(true, 10100, false, false))
-        assertEquals(false, BluetoothBridge.retryXm4Discovery(false, 10100, false, true))
+        assertEquals(true, BluetoothBridge.retryXm4Discovery(true, 3500, false, true))
+        assertEquals(false, BluetoothBridge.retryXm4Discovery(true, 3499, false, true))
+        assertEquals(false, BluetoothBridge.retryXm4Discovery(true, 3500, true, true))
+        assertEquals(false, BluetoothBridge.retryXm4Discovery(true, 3500, false, false))
+        assertEquals(false, BluetoothBridge.retryXm4Discovery(false, 3500, false, true))
+    }
+
+    @Test
+    fun waitsForA2dpConnectingBeforeDroppingClassic() {
+        assertEquals(true, BluetoothBridge.shouldWaitBeforeDroppingClassic(true, 0))
+        assertEquals(true, BluetoothBridge.shouldWaitBeforeDroppingClassic(true, 3499))
+        assertEquals(false, BluetoothBridge.shouldWaitBeforeDroppingClassic(true, 3500))
+        assertEquals(false, BluetoothBridge.shouldWaitBeforeDroppingClassic(false, 0))
+    }
+
+    @Test
+    fun xm4BothNotConnectedAllowsRetryWhileConnecting() {
+        assertEquals(true, BluetoothBridge.xm4BothNotConnected(anyConnected = false, routed = false))
+        assertEquals(false, BluetoothBridge.xm4BothNotConnected(anyConnected = true, routed = false))
+        assertEquals(false, BluetoothBridge.xm4BothNotConnected(anyConnected = false, routed = true))
+        assertEquals(false, BluetoothBridge.xm4BothNotConnected(anyConnected = true, routed = true))
+    }
+
+    @Test
+    fun xm4SplitBrainRetriesOnlyWhenOneBudIsStuckMissing() {
+        assertEquals(true, BluetoothBridge.retryXm4SplitBrain(true, 6000, 1))
+        assertEquals(false, BluetoothBridge.retryXm4SplitBrain(true, 5999, 1))
+        assertEquals(false, BluetoothBridge.retryXm4SplitBrain(true, 6000, 0))
+        assertEquals(false, BluetoothBridge.retryXm4SplitBrain(true, 6000, 2))
+        assertEquals(false, BluetoothBridge.retryXm4SplitBrain(false, 6000, 1))
+    }
+
+    @Test
+    fun xm4ClassicBlockingReleasesLingeringAclWithoutA2dp() {
+        assertEquals(true, BluetoothBridge.xm4ClassicBlocking(true, false, true, 5000))
+        assertEquals(true, BluetoothBridge.xm4ClassicBlocking(false, true, true, 1199))
+        assertEquals(false, BluetoothBridge.xm4ClassicBlocking(false, true, true, 1200))
+        assertEquals(true, BluetoothBridge.xm4ClassicBlocking(false, true, false, 999))
+        assertEquals(false, BluetoothBridge.xm4ClassicBlocking(false, true, false, 1000))
+        assertEquals(false, BluetoothBridge.xm4ClassicBlocking(false, false, true, 0))
     }
 
     @Test

@@ -4,6 +4,7 @@
 //! Used by both Windows desktop and Android backends so queueing, optimistic UI state,
 //! default capability templates, and cached setting snapshots stay 100% consistent.
 
+use crate::i18n::tr;
 use crate::protocol::*;
 
 /// Build a clean baseline `DeviceState` for WF-1000XM4 in LE Audio Bridge mode before
@@ -11,7 +12,7 @@ use crate::protocol::*;
 pub fn default_xm4_le_bridge_state(model_name: &str, fw_version: &str) -> DeviceState {
     let mut s = DeviceState {
         connected: true,
-        status_message: "LE 오디오 제어 모드".to_string(),
+        status_message: tr("LE 오디오 제어 모드", "LE Audio control mode").to_string(),
         model_name: if model_name.is_empty() {
             "WF-1000XM4".to_string()
         } else {

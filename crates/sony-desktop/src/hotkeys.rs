@@ -80,7 +80,12 @@ impl TrayKeys {
     pub fn configure(&mut self, keys: Shortcuts, errors: std::sync::mpsc::Sender<String>) {
         let failed = self.update(keys);
         if !failed.is_empty() {
-            let _ = errors.send(format!("트레이 단축키 등록 실패 · {}", failed.join(", ")));
+            let msg = if sony_mdr_core::is_ko() {
+                format!("트레이 단축키 등록 실패 · {}", failed.join(", "))
+            } else {
+                format!("Failed to register tray shortcut · {}", failed.join(", "))
+            };
+            let _ = errors.send(msg);
         }
     }
 

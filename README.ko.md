@@ -23,6 +23,7 @@ Sony Light는 Windows와 Android에서 **소니 WF-1000XM4의 LE Audio(LC3)** �
 - **배터리**: 단일 / L·R / 케이스 잔량, 충전 상태, 배터리 관리(Battery Care)
 - **연결**: 페어링 모드, 멀티포인트 토글, 재생 기기 전환·잠금, WF-1000XM4 LE Audio (LC3) 전환 및 자동 페어링
 - **시스템**: 착용 감지, 자동 전원 끄기, 좌/우 터치 프리셋·주변 사운드 전환 모드, 전원 끄기
+- **언어**: OS 언어·지역(한국 `ko`/`KR`)에 따라 한국어/영어 자동 선택 (**앱 설정 → 언어**에서 수동 전환 가능)
 - **플랫폼**: Windows 트레이·전역 단축키·Alternative A2DP Driver 코덱 전환 / Android LE Audio 좌우 자동 복구
 
 ## 선택 사항 · Android에서 7.5 ms LC3 사용하기

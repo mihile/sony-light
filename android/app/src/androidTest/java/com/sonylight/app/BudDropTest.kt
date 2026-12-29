@@ -22,6 +22,8 @@ class BudDropTest : Instrumentation() {
     private var inspectAnc = false
     private var watchAnc = false
     private var simulateStream = false
+    private var repairDetached = false
+    private var checkDump = false
     private var le: BluetoothLeAudio? = null
 
     override fun onCreate(arguments: Bundle?) {
@@ -32,6 +34,8 @@ class BudDropTest : Instrumentation() {
         inspectAnc = arguments?.getString("scenario") == "xm4-anc-read"
         watchAnc = arguments?.getString("scenario") == "xm4-watch-anc"
         simulateStream = arguments?.getString("scenario") == "one-stream"
+        repairDetached = arguments?.getString("scenario") == "repair-detached"
+        checkDump = arguments?.getString("scenario") == "read-only-dump"
         start()
     }
 
@@ -69,10 +73,37 @@ class BudDropTest : Instrumentation() {
     }
 
     private fun exercise(): String {
+        if (checkDump) {
+            check(Build.VERSION.SDK_INT >= 33)
+            val before = SystemClock.elapsedRealtime()
+            var parsed = false
+            val err = runCatching {
+                BluetoothDump.run(ProcessBuilder("/system/bin/sleep", "6"), 250L) { parsed = true }
+            }.exceptionOrNull()
+            val delay = SystemClock.elapsedRealtime() - before
+            check(err is java.util.concurrent.TimeoutException && !parsed && delay < 2000) {
+                "deadline reached after ${delay}ms, parser entered=$parsed, error=$err"
+            }
+            SystemClock.sleep(300) // allow the cancelled child to exit
+            val start = SystemClock.elapsedRealtime()
+            val result = BluetoothDump.read { reader ->
+                var active = false
+                var history = false
+                var sinks = 0
+                for (line in reader.lineSequence()) {
+                    if ("== Active Groups:" in line) active = true
+                    if ("--LEASM-" in line) history = true
+                    if (active && "sink" in line && "STREAMING" in line && "CONNECTED" in line) sinks++
+                }
+                check(active && history)
+                "groups=$active history=$history streamingSinks=$sinks"
+            }
+            return "deadlineMs=$delay parserEntered=$parsed $result dumpMs=${SystemClock.elapsedRealtime()-start}"
+        }
         if (watchAnc) return Xm4LeWatch.run(targetContext.applicationContext)
         if (inspectAnc) return Xm4AncRead.run(targetContext.applicationContext)
         if (inspectXm4) return inspectXm4Links()
-        check(Build.VERSION.SDK_INT >= 37 && command == "left" && expectedSuffix.length == 5)
+        check(Build.VERSION.SDK_INT >= 37 && (command == "left" || repairDetached) && expectedSuffix.length == 5)
         val ctx = targetContext.applicationContext
         val audio = ctx.getSystemService(AudioManager::class.java)
         val adapter = ctx.getSystemService(BluetoothManager::class.java).adapter!!
@@ -90,6 +121,18 @@ class BudDropTest : Instrumentation() {
         check(latch.await(3, TimeUnit.SECONDS))
         val profile = checkNotNull(le)
         val monitor = checkNotNull(EarbudLinkReceiver.streams())
+        if (repairDetached) {
+            val limit = SystemClock.elapsedRealtime() + 6000
+            while (monitor.snapshot == null && SystemClock.elapsedRealtime() < limit) Thread.sleep(100)
+            val target = checkNotNull(monitor.snapshot?.detachedProfile) { "No detached LE profile" }
+            check(target.endsWith(expectedSuffix, true) && audio.isMusicActive)
+            val requested = CountDownLatch(1)
+            var accepted = false
+            monitor.manual(target) { accepted = it; requested.countDown() }
+            check(requested.await(4, TimeUnit.SECONDS) && accepted)
+            Thread.sleep(9000)
+            return "rediscovery requested, stereo=${monitor.snapshot?.stereo} status=${monitor.status}"
+        }
         val until = SystemClock.elapsedRealtime() + 5500
         while (monitor.snapshot?.stereo != true && SystemClock.elapsedRealtime() < until) Thread.sleep(150)
         val snapshot = checkNotNull(monitor.snapshot) { "No active group" }

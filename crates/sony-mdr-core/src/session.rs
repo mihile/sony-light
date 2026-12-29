@@ -321,7 +321,11 @@ impl MdrSession {
         let hs_secs = if self.ble { 4 } else { 8 };
         self.handshake_deadline = Some(Instant::now() + Duration::from_secs(hs_secs));
         self.state.connected = true;
-        self.state.status_message = format!("핸드셰이크 중 ({transport_label})...");
+        self.state.status_message = if crate::i18n::is_ko() {
+            format!("핸드셰이크 중 ({transport_label})...")
+        } else {
+            format!("Handshaking ({transport_label})...")
+        };
         self.enqueue(OutgoingPacket {
             data_type: DataType::DataMdr,
             payload: vec![v2::t1::cmd::CONNECT_GET_PROTOCOL_INFO, 0x00],
@@ -724,8 +728,11 @@ impl MdrSession {
                     sent_at: None,
                     query_sent: false,
                 });
-                self.state.multipoint.last_switch_notice =
-                    Some(format!("{target_name} 기기로 전환을 확인하는 중..."));
+                self.state.multipoint.last_switch_notice = Some(if crate::i18n::is_ko() {
+                    format!("{target_name} 기기로 전환을 확인하는 중...")
+                } else {
+                    format!("Confirming switch to {target_name}...")
+                });
                 self.state.multipoint.last_switch_error = false;
             }
             DeviceAction::MultipointDisconnect(_) => {
@@ -741,8 +748,11 @@ impl MdrSession {
                     Some((blocking_mac.clone(), Instant::now() + Duration::from_secs(4)));
                 self.state.multipoint.last_switch_error = false;
                 self.state.multipoint.last_switch_notice = Some(
-                    "기존 재생 기기 연결을 잠시 해제해 전환 중입니다. 4초 후 자동으로 다시 연결됩니다."
-                        .to_string(),
+                    crate::i18n::tr(
+                        "기존 재생 기기 연결을 잠시 해제해 전환 중입니다. 4초 후 자동으로 다시 연결됩니다.",
+                        "Briefly disconnecting the active device to switch. It will reconnect automatically in 4s.",
+                    )
+                    .to_string(),
                 );
             }
             DeviceAction::SetLockedPlaybackDevice(mac_opt) => {
@@ -790,7 +800,11 @@ impl MdrSession {
                                 query_sent: false,
                             });
                             self.state.multipoint.last_switch_notice =
-                                Some(format!("{target_name} 기기로 전환 후 잠금 적용 중..."));
+                                Some(if crate::i18n::is_ko() {
+                                    format!("{target_name} 기기로 전환 후 잠금 적용 중...")
+                                } else {
+                                    format!("Switching to {target_name} and applying lock...")
+                                });
                         }
                     }
                     None => {
@@ -1516,8 +1530,23 @@ impl MdrSession {
                         }
                         ProtocolVersion::Unknown => Vec::new(),
                     };
-                    for p in followups {
-                        self.enqueue(p);
+                    // Front-load XM4 LE Audio queries ahead of battery/NC/EQ polls so mode readback
+                    // and LE MACs finish before competing apps (e.g. Sound Connect) hijack ch.9.
+                    if frame.payload.first().copied() == Some(v2::t1::cmd::CONNECT_RET_DEVICE_INFO)
+                        && followups
+                            .first()
+                            .is_some_and(|p| {
+                                p.data_type == DataType::DataMdr
+                                    && p.payload.first().copied() == Some(v2::t1::cmd::LEA_GET_PARAM)
+                            })
+                    {
+                        for p in followups.into_iter().rev() {
+                            self.tx_queue.push_front(p);
+                        }
+                    } else {
+                        for p in followups {
+                            self.enqueue(p);
+                        }
                     }
                     if let [v2::t1::cmd::SYSTEM_RET_EXT_PARAM | v2::t1::cmd::SYSTEM_NTFY_EXT_PARAM, inq, ..] =
                         frame.payload.as_slice()
@@ -1825,9 +1854,15 @@ impl MdrSession {
                             Instant::now() + Duration::from_millis(3500),
                         ));
                         self.state.multipoint.last_switch_error = false;
-                        self.state.multipoint.last_switch_notice = Some(format!(
-                            "{blk_name} 연결을 잠시 해제해 {tgt_name}(으)로 전환 중... (3초 후 자동 재연결)"
-                        ));
+                        self.state.multipoint.last_switch_notice = Some(if crate::i18n::is_ko() {
+                            format!(
+                                "{blk_name} 연결을 잠시 해제해 {tgt_name}(으)로 전환 중... (3초 후 자동 재연결)"
+                            )
+                        } else {
+                            format!(
+                                "Briefly disconnecting {blk_name} to switch to {tgt_name}... (auto-reconnects in 3s)"
+                            )
+                        });
                         let disc_pkts = v2::encode_v2_action(
                             &DeviceAction::MultipointForceSwitch {
                                 blocking_mac: blk_mac,
@@ -1849,10 +1884,12 @@ impl MdrSession {
                             if switched && pv.sent_at.is_some() {
                                 let pv = self.pending_switch_verify.take().unwrap();
                                 self.state.multipoint.last_switch_error = false;
-                                self.state.multipoint.last_switch_notice = Some(format!(
-                                    "이어폰이 {} 기기를 선택했습니다.",
-                                    pv.target_name
-                                ));
+                                self.state.multipoint.last_switch_notice =
+                                    Some(if crate::i18n::is_ko() {
+                                        format!("이어폰이 {} 기기를 선택했습니다.", pv.target_name)
+                                    } else {
+                                        format!("Headset selected {}.", pv.target_name)
+                                    });
                             } else if pv.query_sent {
                                 let pv = self.pending_switch_verify.take().unwrap();
                                 let holder = self
@@ -1862,12 +1899,20 @@ impl MdrSession {
                                     .iter()
                                     .find(|d| d.connected && d.is_playback_device)
                                     .map(|d| d.name.as_str())
-                                    .unwrap_or("기존 기기");
+                                    .unwrap_or(crate::i18n::tr("기존 기기", "previous device"));
                                 self.state.multipoint.last_switch_error = true;
-                                self.state.multipoint.last_switch_notice = Some(format!(
-                                    "이어폰에서 {holder} 기기가 계속 선택되어 있습니다. {} 선택을 확인하지 못했습니다.",
-                                    pv.target_name
-                                ));
+                                self.state.multipoint.last_switch_notice =
+                                    Some(if crate::i18n::is_ko() {
+                                        format!(
+                                            "이어폰에서 {holder} 기기가 계속 선택되어 있습니다. {} 선택을 확인하지 못했습니다.",
+                                            pv.target_name
+                                        )
+                                    } else {
+                                        format!(
+                                            "Headset is still on {holder}. Could not confirm switch to {}.",
+                                            pv.target_name
+                                        )
+                                    });
                             }
                         }
 
@@ -2177,7 +2222,8 @@ impl MdrSession {
             let t1_en = payload.get(6).copied().unwrap_or(0x00) == 0x00;
             let t2_en = payload.get(7).copied().unwrap_or(0x01) == 0x00;
             self.state.has_table2 = t2_en;
-            self.state.status_message = "연결됨 (MDR v2)".to_string();
+            self.state.status_message =
+                crate::i18n::tr("연결됨 (MDR v2)", "Connected (MDR v2)").to_string();
 
             self.table2_retry_at = (t2_en && !self.state.multipoint.capabilities_received)
                 .then(|| Instant::now() + Duration::from_secs(3));
@@ -2248,7 +2294,8 @@ impl MdrSession {
         } else {
             self.state.protocol = ProtocolVersion::V1;
             self.state.has_table2 = false;
-            self.state.status_message = "연결됨 (MDR v1)".to_string();
+            self.state.status_message =
+                crate::i18n::tr("연결됨 (MDR v1)", "Connected (MDR v1)").to_string();
             self.enqueue(OutgoingPacket {
                 data_type: DataType::DataMdr,
                 payload: vec![v1::cmd::CONNECT_GET_SUPPORT_FUNCTION, 0x00],
@@ -3206,6 +3253,33 @@ mod xm4_le_tests {
         assert_eq!(
             s.state.xm4_le_macs,
             Some(("02:00:00:00:00:03".into(), "02:00:00:00:00:02".into()))
+        );
+    }
+
+    #[test]
+    fn xm4_device_info_front_loads_le_audio_queries() {
+        let mut s = MdrSession::new();
+        s.state.connected = true;
+        s.state.protocol = ProtocolVersion::V2;
+        s.state.model_name = "WF-1000XM4".into();
+        s.state.le_audio_supported = false;
+        s.enqueue(OutgoingPacket {
+            data_type: DataType::DataMdr,
+            payload: vec![v2::t1::cmd::POWER_GET_STATUS, v2::t1::power::LEFT_RIGHT_BATTERY],
+        });
+        // CONNECT_RET_DEVICE_INFO (0x05), type=0x02 (FW version), len=5, "2.3.1"
+        let payload = [0x05, 0x02, 0x05, b'2', b'.', b'3', b'.', b'1'];
+        let _ = s.on_bytes_received(&pack_frame(DataType::DataMdr, 0, &payload));
+        let in_flight_cmd = s.in_flight.as_ref().map(|f| f.packet.payload.first().copied());
+        assert_eq!(in_flight_cmd, Some(Some(v2::t1::cmd::LEA_GET_PARAM)));
+        let queued: Vec<Option<u8>> = s.tx_queue.iter().map(|p| p.payload.first().copied()).collect();
+        assert_eq!(
+            queued,
+            vec![
+                Some(v2::t1::cmd::LEA_GET_STATUS),
+                Some(v2::t1::cmd::LEA_GET_CAPABILITY),
+                Some(v2::t1::cmd::POWER_GET_STATUS),
+            ]
         );
     }
 

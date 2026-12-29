@@ -201,48 +201,48 @@ internal object ShizukuCodec {
         if (!enabled) {
             live75msCached = false
             notifyChanged()
-            return "OK:Shizuku 연동을 껐습니다."
+            return "OK:" + AppLocale.tr("Shizuku 연동을 껐습니다.", "Shizuku integration disabled.", app)
         }
         val (alive, granted) = queryBinderAndPermission()
         if (!alive) {
             notifyChanged()
             return if (isShizukuInstalled(app)) {
-                "ERR:Shizuku 서비스가 실행 중이지 않습니다. Shizuku 앱에서 시작해 주세요."
+                "ERR:" + AppLocale.tr("Shizuku 서비스가 실행 중이지 않습니다. Shizuku 앱에서 시작해 주세요.", "Shizuku service is not running. Start it in the Shizuku app.", app)
             } else {
-                "ERR:Shizuku 앱이 설치되어 있지 않습니다."
+                "ERR:" + AppLocale.tr("Shizuku 앱이 설치되어 있지 않습니다.", "Shizuku app is not installed.", app)
             }
         }
         if (!granted) {
             val requested = requestPermissionInternal()
             notifyChanged()
-            return if (requested) "OK:Shizuku 권한 승인 창을 요청했습니다."
-            else "ERR:Shizuku 앱에서 직접 Sony Light 권한을 허용해 주세요."
+            return if (requested) "OK:" + AppLocale.tr("Shizuku 권한 승인 창을 요청했습니다.", "Requested Shizuku permission prompt.", app)
+            else "ERR:" + AppLocale.tr("Shizuku 앱에서 직접 Sony Light 권한을 허용해 주세요.", "Allow Sony Light in the Shizuku app manually.", app)
         }
         refreshLiveCodecAsync(app, applySavedIfNeeded = true)
         notifyChanged()
-        return "OK:Shizuku 연동이 활성화되었습니다."
+        return "OK:" + AppLocale.tr("Shizuku 연동이 활성화되었습니다.", "Shizuku integration enabled.", app)
     }
 
     fun requestPermission(context: Context): String {
         val app = context.applicationContext
-        if (!isUserEnabled(app)) return "ERR:설정에서 Shizuku 사용을 먼저 켜 주세요."
+        if (!isUserEnabled(app)) return "ERR:" + AppLocale.tr("설정에서 Shizuku 사용을 먼저 켜 주세요.", "Enable 'Use Shizuku' in Settings first.", app)
         val (alive, granted) = queryBinderAndPermission()
         if (!alive) {
             return if (isShizukuInstalled(app)) {
-                "ERR:Shizuku 서비스가 실행 중이지 않습니다."
+                "ERR:" + AppLocale.tr("Shizuku 서비스가 실행 중이지 않습니다.", "Shizuku service is not running.", app)
             } else {
-                "ERR:Shizuku 앱이 설치되어 있지 않습니다."
+                "ERR:" + AppLocale.tr("Shizuku 앱이 설치되어 있지 않습니다.", "Shizuku app is not installed.", app)
             }
         }
         if (granted) {
             refreshLiveCodecAsync(app, applySavedIfNeeded = true)
             notifyChanged()
-            return "OK:이미 Shizuku 권한이 승인되어 있습니다."
+            return "OK:" + AppLocale.tr("이미 Shizuku 권한이 승인되어 있습니다.", "Shizuku permission is already granted.", app)
         }
         return if (requestPermissionInternal()) {
-            "OK:Shizuku 권한 승인 창을 열었습니다."
+            "OK:" + AppLocale.tr("Shizuku 권한 승인 창을 열었습니다.", "Opened Shizuku permission prompt.", app)
         } else {
-            "ERR:Shizuku 앱에서 직접 Sony Light 권한을 허용해 주세요."
+            "ERR:" + AppLocale.tr("Shizuku 앱에서 직접 Sony Light 권한을 허용해 주세요.", "Allow Sony Light in the Shizuku app manually.", app)
         }
     }
 
@@ -312,12 +312,12 @@ internal object ShizukuCodec {
             groupId: Int
         ) -> T
     ): Result<T> = runCatching {
-        check(snapshot(context).isReady) { "Shizuku 연동 상태를 확인해 주세요." }
+        check(snapshot(context).isReady) { AppLocale.tr("Shizuku 연동 상태를 확인해 주세요.", "Check Shizuku status.", context) }
         ensureHiddenApiExemptions()
         val bm = context.getSystemService(BluetoothManager::class.java)
-            ?: error("블루투스 서비스를 찾을 수 없습니다.")
-        val adapter = bm.adapter ?: error("블루투스를 켜 주세요.")
-        if (!adapter.isEnabled) error("블루투스를 켜 주세요.")
+            ?: error(AppLocale.tr("블루투스 서비스를 찾을 수 없습니다.", "Bluetooth service not found.", context))
+        val adapter = bm.adapter ?: error(AppLocale.tr("블루투스를 켜 주세요.", "Please turn on Bluetooth.", context))
+        if (!adapter.isEnabled) error(AppLocale.tr("블루투스를 켜 주세요.", "Please turn on Bluetooth.", context))
 
         val latch = CountDownLatch(1)
         val proxyRef = AtomicReference<BluetoothLeAudio?>()
@@ -329,22 +329,22 @@ internal object ShizukuCodec {
             override fun onServiceDisconnected(profile: Int) {}
         }, BluetoothProfile.LE_AUDIO)
         if (!opened || !latch.await(4, TimeUnit.SECONDS)) {
-            error("LE 오디오 서비스 연결 시간이 초과되었습니다.")
+            error(AppLocale.tr("LE 오디오 서비스 연결 시간이 초과되었습니다.", "Timed out connecting to LE Audio service.", context))
         }
-        val leProxy = proxyRef.get() ?: error("LE 오디오 프록시를 열지 못했습니다.")
+        val leProxy = proxyRef.get() ?: error(AppLocale.tr("LE 오디오 프록시를 열지 못했습니다.", "Could not open LE Audio proxy.", context))
         try {
             // The user can disable integration while waiting for the profile proxy.
-            check(isUserEnabled(context)) { "Shizuku 사용이 꺼져 있습니다." }
+            check(isUserEnabled(context)) { AppLocale.tr("Shizuku 사용이 꺼져 있습니다.", "Shizuku is turned off.", context) }
             val getService = BluetoothLeAudio::class.java.getDeclaredMethod("getService").apply {
                 isAccessible = true
             }
             val rawService = getService.invoke(leProxy) as? IInterface
-                ?: error("IBluetoothLeAudio 바인더를 가져오지 못했습니다.")
+                ?: error(AppLocale.tr("IBluetoothLeAudio 바인더를 가져오지 못했습니다.", "Failed to get IBluetoothLeAudio binder.", context))
             val wrappedBinder: IBinder = ShizukuBinderWrapper(rawService.asBinder())
             val stubCls = Class.forName("android.bluetooth.IBluetoothLeAudio\$Stub")
             val privilegedService = stubCls.getMethod("asInterface", IBinder::class.java)
                 .invoke(null, wrappedBinder)
-                ?: error("Shizuku 바인더 래핑에 실패했습니다.")
+                ?: error(AppLocale.tr("Shizuku 바인더 래핑에 실패했습니다.", "Failed to wrap Shizuku binder.", context))
 
             val uid = Shizuku.getUid()
             val attr = AttributionSource.Builder(uid)
@@ -497,12 +497,12 @@ internal object ShizukuCodec {
             )
         }
         check(snapshot(app).canWriteCodec(enable75ms, Xm4LowLatency.isKeeperProcessRunning(app))) {
-            "Shizuku 연동과 저지연 서비스 상태를 확인해 주세요."
+            AppLocale.tr("Shizuku 연동과 저지연 서비스 상태를 확인해 주세요.", "Check Shizuku and low-latency service status.", app)
         }
         writeCodecPreference(svc, groupId, inCfg, outCfg, attr)
         if (Xm4LowLatency.isXm4LeConnected(app)) {
             SystemClock.sleep(900)
-            check(snapshot(app).isReady) { "Shizuku 연동 상태를 확인해 주세요." }
+            check(snapshot(app).isReady) { AppLocale.tr("Shizuku 연동 상태를 확인해 주세요.", "Check Shizuku status.", app) }
             val after = readCodecStatus(svc, groupId, attr)?.outputCodecConfig
             live75msCached = after != null && is48k75msOutput(
                 after.sampleRate,
@@ -532,56 +532,57 @@ internal object ShizukuCodec {
      */
     @Synchronized
     fun applyXm4Codec75ms(context: Context, enable75ms: Boolean): String {
-        if (Build.VERSION.SDK_INT < 33) return "ERR:Android 13 이상에서 지원합니다."
+        if (Build.VERSION.SDK_INT < 33) return "ERR:" + AppLocale.tr("Android 13 이상에서 지원합니다.", "Requires Android 13 or higher.", context)
         val app = context.applicationContext
         if (!isUserEnabled(app)) {
-            return "ERR:상단 설정에서 'Shizuku 사용'을 먼저 켜 주세요."
+            return "ERR:" + AppLocale.tr("상단 설정에서 'Shizuku 사용'을 먼저 켜 주세요.", "Enable 'Use Shizuku' in App Settings first.", app)
         }
         val (alive, granted) = queryBinderAndPermission()
-        if (!alive) return "ERR:Shizuku 서비스가 연결되어 있지 않습니다."
+        if (!alive) return "ERR:" + AppLocale.tr("Shizuku 서비스가 연결되어 있지 않습니다.", "Shizuku service is not connected.", app)
         if (!granted) {
             requestPermissionInternal()
-            return "ERR:Shizuku 권한을 먼저 승인해 주세요."
+            return "ERR:" + AppLocale.tr("Shizuku 권한을 먼저 승인해 주세요.", "Approve Shizuku permission first.", app)
         }
 
         if (enable75ms) {
             if (!Xm4LowLatency.isXm4LeConnected(app)) {
                 save75msPreferred(app, true)
                 notifyChanged()
-                return "OK:저장됨 · WF-1000XM4 LE 연결 시 7.5ms(192kbps)가 적용됩니다."
+                return "OK:" + AppLocale.tr("저장됨 · WF-1000XM4 LE 연결 시 7.5ms(192kbps)가 적용됩니다.", "Saved · 7.5ms (192kbps) will apply when WF-1000XM4 LE connects.", app)
             }
             Xm4LowLatency.armFromForeground(app, pendingConnect = false)
-            if (!awaitKeeper(app)) return "ERR:저지연 서비스가 시작되지 않아 7.5ms를 적용하지 않았습니다."
+            if (!awaitKeeper(app)) return "ERR:" + AppLocale.tr("저지연 서비스가 시작되지 않아 7.5ms를 적용하지 않았습니다.", "Low-latency service did not start; 7.5ms was not applied.", app)
         }
 
         val res = withPrivilegedLeAudio(app) { _, svc, attr, buds, groupId ->
             if (buds.isEmpty() || groupId < 0) {
                 return@withPrivilegedLeAudio if (enable75ms) {
                     save75msPreferred(app, true)
-                    "OK:저장됨 · WF-1000XM4 LE 연결 시 7.5ms(192kbps)가 적용됩니다."
+                    "OK:" + AppLocale.tr("저장됨 · WF-1000XM4 LE 연결 시 7.5ms(192kbps)가 적용됩니다.", "Saved · 7.5ms (192kbps) will apply when WF-1000XM4 LE connects.", app)
                 } else {
-                    "ERR:WF-1000XM4 LE 연결 후 7.5ms를 해제해 주세요."
+                    "ERR:" + AppLocale.tr("WF-1000XM4 LE 연결 후 7.5ms를 해제해 주세요.", "Connect WF-1000XM4 LE first to disable 7.5ms.", app)
                 }
             }
             val ok = applyInternal(app, svc, attr, groupId, enable75ms)
             if (!enable75ms && !ok) {
-                return@withPrivilegedLeAudio "ERR:기본 코덱(10ms) 복원을 확인하지 못했습니다."
+                return@withPrivilegedLeAudio "ERR:" + AppLocale.tr("기본 코덱(10ms) 복원을 확인하지 못했습니다.", "Could not confirm default codec (10ms) restore.", app)
             }
             save75msPreferred(app, enable75ms)
             if (enable75ms) {
                 if (ok || !Xm4LowLatency.isXm4LeConnected(app)) {
-                    "OK:7.5ms 왜곡 방지 코덱 적용됨 (48kHz · 192kbps)"
+                    "OK:" + AppLocale.tr("7.5ms 왜곡 방지 코덱 적용됨 (48kHz · 192kbps)", "7.5ms anti-distortion codec applied (48kHz · 192kbps)", app)
                 } else {
-                    "OK:7.5ms 코덱 선호 설정됨 · 재연결 시 반영됩니다."
+                    "OK:" + AppLocale.tr("7.5ms 코덱 선호 설정됨 · 재연결 시 반영됩니다.", "7.5ms codec preference saved · applies on reconnect.", app)
                 }
             } else {
-                "OK:기본 코덱(10ms)으로 복원되었습니다."
+                "OK:" + AppLocale.tr("기본 코덱(10ms)으로 복원되었습니다.", "Restored to default codec (10ms).", app)
             }
         }
         notifyChanged()
         return res.getOrElse { e ->
             Log.w(TAG, "applyXm4Codec75ms($enable75ms) failed", e)
-            "ERR:코덱 설정 실패: ${e.message ?: e.javaClass.simpleName}"
+            val err = e.message ?: e.javaClass.simpleName
+            if (AppLocale.isKorean(app)) "ERR:코덱 설정 실패: $err" else "ERR:Codec update failed: $err"
         }
     }
 }

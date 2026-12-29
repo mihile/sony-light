@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use sony_mdr_core::{is_ko, LanguagePref};
 use sony_ui::{DesktopPrefs, NoticePrefs, Shortcuts};
 
 fn settings_path() -> Option<PathBuf> {
@@ -86,7 +87,13 @@ fn write_ini(update: impl FnOnce(&str) -> String) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         };
         let body = update(&text);
-        std::fs::write(&path, body).map_err(|e| format!("설정 파일 저장 실패: {e}"))?;
+        std::fs::write(&path, body).map_err(|e| {
+            if is_ko() {
+                format!("설정 파일 저장 실패: {e}")
+            } else {
+                format!("Failed to save settings file: {e}")
+            }
+        })?;
     }
     Ok(())
 }
@@ -179,6 +186,28 @@ pub fn save_notice_prefs(prefs: NoticePrefs) {
     }
 }
 
+pub fn load_language_pref() -> LanguagePref {
+    let text = settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    parse_language_pref(&text)
+}
+
+fn parse_language_pref(text: &str) -> LanguagePref {
+    for (k, v) in text.lines().filter_map(|line| line.split_once('=')) {
+        if k.trim() == "language" {
+            return LanguagePref::decode(v);
+        }
+    }
+    LanguagePref::Auto
+}
+
+pub fn save_language_pref(pref: LanguagePref) {
+    if let Err(e) = write_ini(|text| updated_ini(text, "language", Some(pref.encode()))) {
+        log::warn!("Cannot persist language preference: {e}");
+    }
+}
+
 pub fn save_prefs(prefs: DesktopPrefs) -> Result<(), String> {
     write_ini(|text| with_prefs(text, prefs))?;
     if prefs.start_with_windows != is_startup_enabled() {
@@ -218,6 +247,18 @@ fn notice_preferences_roundtrip_and_preserve_other_settings() {
         hide_xm4_le_switch: true,
     };
     assert_eq!(parse_notice_prefs(&with_notice_prefs(&saved, p2)), p2);
+}
+
+#[test]
+fn language_preference_roundtrip_and_preserves_other_settings() {
+    let base = "close_to_tray=false\nlocked_playback_mac_AA=phone\n";
+    assert_eq!(parse_language_pref(base), LanguagePref::Auto);
+    for pref in LanguagePref::ALL {
+        let saved = updated_ini(base, "language", Some(pref.encode()));
+        assert!(saved.contains("close_to_tray=false\n"));
+        assert!(saved.contains("locked_playback_mac_AA=phone\n"));
+        assert_eq!(parse_language_pref(&saved), pref);
+    }
 }
 
 #[test]
@@ -290,17 +331,34 @@ mod win_reg {
                 &mut hkey,
             )
             .ok()
-            .map_err(|e| format!("시작프로그램 레지스트리 열기 실패: {e}"))?;
+            .map_err(|e| {
+                if sony_mdr_core::is_ko() {
+                    format!("시작프로그램 레지스트리 열기 실패: {e}")
+                } else {
+                    format!("Failed to open startup registry key: {e}")
+                }
+            })?;
 
             let res = if enable {
-                let exe = std::env::current_exe()
-                    .map_err(|e| format!("실행 파일 경로 확인 실패: {e}"))?;
+                let exe = std::env::current_exe().map_err(|e| {
+                    if sony_mdr_core::is_ko() {
+                        format!("실행 파일 경로 확인 실패: {e}")
+                    } else {
+                        format!("Failed to resolve executable path: {e}")
+                    }
+                })?;
                 let cmd = format!("\"{}\" --tray", exe.display());
                 let wide = to_wide(&cmd);
                 let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
                 RegSetValueExW(hkey, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(bytes))
                     .ok()
-                    .map_err(|e| format!("시작프로그램 등록 실패: {e}"))
+                    .map_err(|e| {
+                        if sony_mdr_core::is_ko() {
+                            format!("시작프로그램 등록 실패: {e}")
+                        } else {
+                            format!("Failed to register startup entry: {e}")
+                        }
+                    })
             } else {
                 // Ignore ERROR_FILE_NOT_FOUND when deleting an already-absent value
                 let _ = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));

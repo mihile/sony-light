@@ -296,8 +296,13 @@ pub fn handle_v1_payload(
                 let slot = payload[1].saturating_sub(1);
                 let setting_type = payload[2];
                 let mut off = 4;
-                let title = read_prefixed_string(payload, &mut off)
-                    .unwrap_or_else(|| format!("일반 설정 {}", slot + 1));
+                let title = read_prefixed_string(payload, &mut off).unwrap_or_else(|| {
+                    if crate::i18n::is_ko() {
+                        format!("일반 설정 {}", slot + 1)
+                    } else {
+                        format!("General Setting {}", slot + 1)
+                    }
+                });
                 let subtitle = read_prefixed_string(payload, &mut off).unwrap_or_default();
                 let value = if setting_type == 0x01 {
                     let mut opts = Vec::new();

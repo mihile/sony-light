@@ -1,10 +1,18 @@
 package com.sonylight.app
 
+internal fun hasLeAudioServices(services: Set<java.util.UUID>) =
+    listOf("184e", "1850").all { id ->
+        java.util.UUID.fromString("0000$id-0000-1000-8000-00805f9b34fb") in services
+    }
+
 /** Only the current LE Audio table counts. Never infer playback from historical events. */
 internal data class StreamHealth(
     val left: String, val right: String, val leftPlaying: Boolean, val rightPlaying: Boolean,
     val media: Boolean,
-    val absentLink: String? = null
+    val absentLink: String? = null,
+    // Android may keep the ACL while the LE Audio client has rejected the
+    // service database. Opening another GATT link cannot fix this state.
+    val detachedProfile: String? = null
 ) {
     val missing: String?
         get() = when {
@@ -13,12 +21,18 @@ internal data class StreamHealth(
             else -> left
         }
     val stereo get() = media && leftPlaying && rightPlaying
+    val missingSide get() = missing?.let {
+        if (it == left) AppLocale.tr("왼쪽", "Left") else AppLocale.tr("오른쪽", "Right")
+    }
 
     companion object {
         private val device = Regex("""Device \[([^\]]+)]\s*:\s*CONNECTED\b""")
         private val anyDevice = Regex("""Device \[([^\]]+)]\s*:""")
         private val awaitingLink = Regex(
-            """Device \[([^\]]+)]\s*:\s*CONNECTING_AUTOCONNECT \(0x07\),.*\bconn_id: -1, acl_handle: 65535\b"""
+            """Device \[([^\]]+)]\s*:\s*CONNECTING_AUTOCONNECT \(0x(?:07|70)\),.*\bconn_id: -1, acl_handle: 65535\b"""
+        )
+        private val detached = Regex(
+            """Device \[([^\]]+)]\s*:\s*DISCONNECTED \(0x00\),.*\bconn_id: -1, acl_handle: (\d+), mtu: 0\b"""
         )
         private val count = Regex("""== ASEs \((\d+)\):""")
         private val row = Regex("""^\d+\s+(true|false)\s+(sink|source)\s+(\d+)\s*/\s*\d+\s+\d+\s+\d+\s+\d+\s+(\w+)\s+\(0x\w+\)\s+(\w+)\s+\(0x\w+\)\s+(\w+)\s+\(0x\w+\)$""")
@@ -78,17 +92,22 @@ internal data class StreamHealth(
                 (oneLink || section.any { it.matches(Regex("""Num of devices:\s*2 \(2 connected\)""")) })
             val endpoints = mutableMapOf<String, Pair<String, Boolean>>()
             var absent: String? = null
+            var detachedAddress: String? = null
             var current: String? = null
             var side: String? = null
             for ((index, line) in section.withIndex()) {
                 if (line.contains("Device [")) {
                     val offline = awaitingLink.find(line)
-                    if (offline != null && (!oneLink || absent != null)) return null
-                    val masked = (offline ?: device.find(line))?.groupValues?.get(1) ?: return null
+                    val stale = detached.find(line)
+                    if (stale != null && stale.groupValues[2].toIntOrNull() !in 0..0xeff) return null
+                    if ((offline != null || stale != null) &&
+                        (!oneLink || absent != null || detachedAddress != null)) return null
+                    val masked = (offline ?: stale ?: device.find(line))?.groupValues?.get(1) ?: return null
                     if (masked.length != 17) return null
                     current = pair.singleOrNull { it.address.endsWith(masked.takeLast(5), true) }?.address
                         ?: return null
                     if (offline != null) absent = current
+                    if (stale != null) detachedAddress = current
                     side = null
                 }
                 if (line.startsWith("Audio Locations: Sink=")) {
@@ -119,16 +138,33 @@ internal data class StreamHealth(
             val left = endpoints["left"] ?: return null
             val right = endpoints["right"] ?: return null
             if (left.first == right.first || endpoints.size != 2) return null
-            val result = StreamHealth(left.first, right.first, left.second, right.second, media, absent)
-            if (oneLink && (absent == null || result.missing != absent)) return null
+            val result = StreamHealth(left.first, right.first, left.second, right.second, media, absent, detachedAddress)
+            if (oneLink && (result.missing == null || result.missing != (absent ?: detachedAddress))) return null
             return result
         }
     }
 }
 
 internal class StreamPolicy {
+    private var setupRechecks = 0
+
+    // The first dump can land between the player start and CIS setup.
+    // Retry just the observation, never an audio command.
+    fun recheckSetup(health: StreamHealth?): Boolean {
+        if (health?.media == true) {
+            setupRechecks = 0
+            return false
+        }
+        if (setupRechecks >= 2) return false
+        setupRechecks++
+        return true
+    }
+
+    fun endPlayback() {
+        setupRechecks = 0
+    }
+
     private var candidate: String? = null
-    private var candidateLink: String? = null
     private var since = 0L
     private var last = 0L
     private val attempted = mutableSetOf<String>()
@@ -144,10 +180,12 @@ internal class StreamPolicy {
         } else {
             healthySince = null
         }
-        val missing = health?.missing
-        if (missing == null || missing != candidate || health.absentLink != candidateLink || now - last > 9000) {
+        // Java reports both profiles connected. If the native client is still
+        // auto-connecting or rejected one profile, a direct GATT probe can open
+        // the control-only server. Leave that link to the system LE client.
+        val missing = health?.takeIf { it.detachedProfile == null && it.absentLink == null }?.missing
+        if (missing == null || missing != candidate || now - last > 9000) {
             candidate = missing
-            candidateLink = health?.absentLink
             since = now
         }
         last = now

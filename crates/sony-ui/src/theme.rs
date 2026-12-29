@@ -657,7 +657,11 @@ pub fn sony_slider(
     }
 
     response.widget_info(|| {
-        egui::WidgetInfo::slider(ui.is_enabled(), *value as f64, "주변 사운드 강도")
+        egui::WidgetInfo::slider(
+            ui.is_enabled(),
+            *value as f64,
+            sony_mdr_core::tr("주변 사운드 강도", "Ambient Sound Level"),
+        )
     });
 
     if ui.is_rect_visible(rect) {
@@ -949,13 +953,13 @@ pub fn playback_button(ui: &mut egui::Ui, show_lock: bool, locked: bool, pending
         },
     );
     let label = if pending {
-        "전환 중"
+        sony_mdr_core::tr("전환 중", "Switching")
     } else if !show_lock {
-        "재생 전환"
+        sony_mdr_core::tr("재생 전환", "Switch")
     } else if locked {
-        "잠금 해제"
+        sony_mdr_core::tr("잠금 해제", "Unlock")
     } else {
-        "잠금"
+        sony_mdr_core::tr("잠금", "Lock")
     };
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled() && !pending, label)
@@ -1008,9 +1012,9 @@ pub fn playback_button(ui: &mut egui::Ui, show_lock: bool, locked: bool, pending
                 if role < 0.25 {
                     egui::Spinner::new().color(white).paint_at(ui, spinner);
                 }
-                ("전환 중", 8.0)
+                (sony_mdr_core::tr("전환 중", "Wait…"), 8.0)
             } else {
-                ("재생 전환", 0.0)
+                (sony_mdr_core::tr("재생 전환", "Switch"), 0.0)
             };
             content.text(
                 center + egui::vec2(shift, 0.0),
@@ -1027,7 +1031,7 @@ pub fn playback_button(ui: &mut egui::Ui, show_lock: bool, locked: bool, pending
             content.text(
                 center - egui::vec2(11.0, 0.0),
                 Align2::CENTER_CENTER,
-                "잠금",
+                sony_mdr_core::tr("잠금", "Lock"),
                 FontId::proportional(12.0),
                 fg,
             );

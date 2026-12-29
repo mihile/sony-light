@@ -14,15 +14,16 @@ Sony Light is an unofficial open-source app for Windows and Android that enables
 ## How to enable LE Audio on WF-1000XM4
 
 1. Wear both earbuds, connect over Classic Bluetooth and select **Control** in Sony Light.
-2. Open **Connection → LE Audio (LC3)** and accept the pairing prompts. If pairing stalls, follow the [manual pairing steps](https://mihile.github.io/sony-light/#setup).
+2. Open **Connect → LE Audio (LC3)** and accept the pairing prompts. If pairing stalls, follow the [manual pairing steps](https://mihile.github.io/sony-light/#setup).
 3. Play music, check for **LC3** in Sony Light and listen for sound in **both earbuds**. Basic pairing works without Shizuku.
 
 ## Features
 
 - **Sound**: ANC / Ambient Sound (1-20) / Off, Focus on Voice, Auto Ambient (XM5/XM6), Wind Noise Reduction (V1), EQ, DSEE Extreme, Speak-to-Chat
 - **Battery**: Single / L & R / Case levels, charging state, Battery Care
-- **Connection**: Pairing mode, multipoint toggle, playback switch & lock, WF-1000XM4 LE Audio (LC3) switching and pairing
+- **Connect**: Pairing mode, multipoint toggle, playback switch & lock, WF-1000XM4 LE Audio (LC3) switching and pairing
 - **System**: Wear detection, auto power-off, L/R touch presets & ambient cycle, power off
+- **Language**: Automatic English / Korean based on OS language or region (manual override in **App Settings → Language**)
 - **Platform**: Windows tray, global hotkeys, Alternative A2DP Driver codec switch / Android stereo LE Audio recovery
 
 ## Optional 7.5 ms LC3 on Android
@@ -30,8 +31,8 @@ Sony Light is an unofficial open-source app for Windows and Android that enables
 If voices sound doubled or distorted after playback resumes, try **7.5 ms LC3 with Low Latency**. On a Galaxy S25 Edge (Android 17) with WF-1000XM4 firmware 2.3.1, the listener heard distortion **roughly once in three tries with the option off** and **none with it on**. The total number of trials was not recorded.
 
 1. Connect the XM4 over LE Audio and start Shizuku on the phone.
-2. In Sony Light, open **App settings → Use Shizuku** (`앱 설정 → Shizuku 사용`) and grant access.
-3. Open **Connection → 7.5 ms codec** (`연결 → 7.5ms 왜곡 방지 코덱`). Turn it on to request **48 kHz, 90 bytes per ear per frame, 192 kbps stereo**.
+2. In Sony Light, open **App Settings → Use Shizuku** and grant access.
+3. Open **Connect → 7.5ms Anti-Distortion Codec**. Turn it on to request **48 kHz, 90 bytes per ear per frame, 192 kbps stereo**.
 
 The switch requires Android 13+, a running Shizuku service and permission. To restore the default codec, **turn off the 7.5 ms switch before disabling Shizuku**. Disabling Shizuku alone leaves the phone’s codec preference in place.
 
@@ -75,12 +76,12 @@ adb shell pm grant com.sonylight.xm4keep android.permission.BLUETOOTH_CONNECT
 
 ### WF-1000XM6 Notes
 
-- **Multipoint playback lock (Windows and Android)** — If the saved device shows “잠금 대기” (lock pending) while the other device is selected, Sony Light checks the playback source and both lock settings again. If only source keeping has reset, it requests the saved source once, keeps both devices connected and waits for the earbuds to confirm the source before locking it. A full unlock on the other device is respected.
+- **Multipoint playback lock (Windows and Android)** — If the saved device shows **Lock pending** while the other device is selected, Sony Light checks the playback source and both lock settings again. If only source keeping has reset, it requests the saved source once, keeps both devices connected and waits for the earbuds to confirm the source before locking it. A full unlock on the other device is respected.
 - **Background monitoring (Android)** — While Sony Light controls the XM6 and a playback device is locked, a foreground service checks the source when playback changes or the screen turns off. Brief changes between videos are checked again after 350 ms. Unlock playback or release control to stop monitoring.
 - **Verification** — With a Galaxy S25 Edge and Windows PC connected, the phone lock survived releasing and reacquiring control. When Android still reported both earbuds connected after the right LE link timed out, Sony Light restored the right link while the left kept streaming. Two screen-off tests showed no repeat link loss. The logs could not rule out brief PC audio between videos. Windows protocol tests cover Classic RFCOMM and BLE, including a missing saved lock and an unlock from the other device.
 - **Closing the app (Android)** — Removing Sony Light from Recents now stops the native event loop. In two tests with the lock monitor active, the activity closed in 25 ms and 17 ms. The previous hang triggered an Android “App isn't responding” warning after 30 seconds.
 - **Codec switching**: Displays live media route/codec. On Windows with Alternative A2DP Driver 1.8.x (AAC + LDAC), switches from the header codec control.
-- **One earbud stuck connecting (Android 17+)** — In **App settings → Connection recovery**, approve both earbuds and select the affected side. When diagnostics identify the pair, manual recovery is available even with one side offline. It may refresh the GATT cache and briefly disconnect both earbuds.
+- **One earbud stuck connecting (Android 17+)** — In **App Settings → Connection Recovery**, approve both earbuds and select the affected side. When diagnostics identify the pair, manual recovery is available even with one side offline. It may refresh the GATT cache and briefly disconnect both earbuds.
 - **Stereo LE recovery (Android 13+)**: Reconnects a dropped single bud after 4s during playback. Optional `DUMP` permission enables dropped-stream detection on Android 17+ (no raw output saved/sent):
   `adb shell pm grant com.sonylight.app android.permission.DUMP`
 

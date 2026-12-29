@@ -13,12 +13,79 @@ mod win_codec;
 #[cfg(windows)]
 mod route_log;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use bt_windows::{send_tray_nc_mode, SharedEguiCtx, TrayActionSender, WindowsBackend};
-use sony_mdr_core::NcAsmMode;
+use sony_mdr_core::{tr, NcAsmMode};
 use sony_ui::{SonyLightApp, WindowCommand};
+
+#[cfg(windows)]
+pub(crate) struct TrayMenuItems {
+    open: tray_icon::menu::MenuItem,
+    anc: tray_icon::menu::MenuItem,
+    amb: tray_icon::menu::MenuItem,
+    off: tray_icon::menu::MenuItem,
+    quit: tray_icon::menu::MenuItem,
+}
+
+#[cfg(windows)]
+impl TrayMenuItems {
+    pub(crate) fn refresh_labels(&self) {
+        self.open.set_text(tr("창 열기", "Open Window"));
+        self.anc.set_text(tr("노이즈 캔슬링 (ANC)", "Noise Cancelling (ANC)"));
+        self.amb.set_text(tr("주변 사운드", "Ambient Sound"));
+        self.off.set_text(tr("주변 사운드 제어 끄기", "Ambient Sound Control Off"));
+        self.quit.set_text(tr("Sony Light 종료", "Quit Sony Light"));
+    }
+}
+
+#[cfg(windows)]
+fn detect_system_korean() -> bool {
+    use windows::Win32::Globalization::{
+        GetGeoInfoW, GetUserDefaultLocaleName, GetUserDefaultUILanguage, GetUserGeoID,
+        GEOCLASS_NATION, GEO_ISO2,
+    };
+
+    unsafe {
+        if (GetUserDefaultUILanguage() & 0x3FF) == 0x12 {
+            return true;
+        }
+        let mut locale_buf = [0u16; 85];
+        let n = GetUserDefaultLocaleName(&mut locale_buf);
+        if n > 1 {
+            let tag = String::from_utf16_lossy(&locale_buf[..(n as usize - 1)]);
+            if sony_mdr_core::i18n::is_korean_locale_tag(&tag) {
+                return true;
+            }
+        }
+        let geo = GetUserGeoID(GEOCLASS_NATION);
+        if geo != -1 {
+            let mut iso_buf = [0u16; 8];
+            let m = GetGeoInfoW(geo, GEO_ISO2, Some(&mut iso_buf), 0);
+            if m > 1 {
+                let iso = String::from_utf16_lossy(&iso_buf[..(m as usize - 1)]);
+                if iso.eq_ignore_ascii_case("KR") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn detect_system_korean() -> bool {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.trim().is_empty() {
+                return sony_mdr_core::i18n::is_korean_locale_tag(&val);
+            }
+        }
+    }
+    false
+}
 
 const APP_ICON_64_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 
@@ -46,20 +113,21 @@ fn downsample_icon_64_to_32() -> Vec<u8> {
 }
 
 #[cfg(windows)]
-fn show_main_window_win32(win_tx: &Sender<WindowCommand>, shared_ctx: &SharedEguiCtx) {
+fn show_main_window_win32(
+    win_tx: &Sender<WindowCommand>,
+    shared_ctx: &SharedEguiCtx,
+    in_tray: &Arc<AtomicBool>,
+) {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
 
+    in_tray.store(false, Ordering::SeqCst);
     let _ = win_tx.send(WindowCommand::Show);
-    if let Ok(guard) = shared_ctx.lock() {
-        if let Some(ctx) = guard.as_ref() {
-            ctx.request_repaint();
-        }
-    }
 
-    // Belt-and-suspenders Win32 restore so a hidden window (--tray / closed-to-tray) always wakes up immediately.
+    // Show the Win32 HWND BEFORE requesting an egui repaint so WM_PAINT / RedrawRequested
+    // is actually delivered (requesting repaint while WS_VISIBLE=0 stalls eframe in Poll).
     let title: Vec<u16> = "Sony Light".encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
@@ -70,6 +138,12 @@ fn show_main_window_win32(win_tx: &Sender<WindowCommand>, shared_ctx: &SharedEgu
             }
         }
     }
+
+    if let Ok(guard) = shared_ctx.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -77,16 +151,17 @@ fn setup_tray(
     shared_tx: TrayActionSender,
     win_tx: Sender<WindowCommand>,
     shared_ctx: SharedEguiCtx,
-) -> Option<tray_icon::TrayIcon> {
+    in_tray: Arc<AtomicBool>,
+) -> Option<(tray_icon::TrayIcon, TrayMenuItems)> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let menu = Menu::new();
-    let item_open = MenuItem::new("창 열기", true, None);
-    let item_anc = MenuItem::new("노이즈 캔슬링 (ANC)", true, None);
-    let item_amb = MenuItem::new("주변 사운드", true, None);
-    let item_off = MenuItem::new("주변 사운드 제어 끄기", true, None);
-    let item_quit = MenuItem::new("Sony Light 종료", true, None);
+    let item_open = MenuItem::new(tr("창 열기", "Open Window"), true, None);
+    let item_anc = MenuItem::new(tr("노이즈 캔슬링 (ANC)", "Noise Cancelling (ANC)"), true, None);
+    let item_amb = MenuItem::new(tr("주변 사운드", "Ambient Sound"), true, None);
+    let item_off = MenuItem::new(tr("주변 사운드 제어 끄기", "Ambient Sound Control Off"), true, None);
+    let item_quit = MenuItem::new(tr("Sony Light 종료", "Quit Sony Light"), true, None);
 
     let id_open = item_open.id().clone();
     let id_anc = item_anc.id().clone();
@@ -102,6 +177,14 @@ fn setup_tray(
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_quit);
 
+    let items = TrayMenuItems {
+        open: item_open,
+        anc: item_anc,
+        amb: item_amb,
+        off: item_off,
+        quit: item_quit,
+    };
+
     let rgba = downsample_icon_64_to_32();
     let icon = Icon::from_rgba(rgba, 32, 32).ok()?;
     let tray = TrayIconBuilder::new()
@@ -114,6 +197,7 @@ fn setup_tray(
     // Handle tray icon left-click / double-click -> restore window
     let win_tx_click = win_tx.clone();
     let ctx_click = shared_ctx.clone();
+    let tray_click = in_tray.clone();
     std::thread::spawn(move || loop {
         if let Ok(evt) = TrayIconEvent::receiver().recv() {
             let should_open = matches!(
@@ -128,7 +212,7 @@ fn setup_tray(
                 }
             );
             if should_open {
-                show_main_window_win32(&win_tx_click, &ctx_click);
+                show_main_window_win32(&win_tx_click, &ctx_click, &tray_click);
             }
         }
     });
@@ -137,7 +221,7 @@ fn setup_tray(
     std::thread::spawn(move || loop {
         if let Ok(evt) = MenuEvent::receiver().recv() {
             if evt.id == id_open {
-                show_main_window_win32(&win_tx, &shared_ctx);
+                show_main_window_win32(&win_tx, &shared_ctx, &in_tray);
             } else if evt.id == id_anc {
                 send_tray_nc_mode(&shared_tx, NcAsmMode::NoiseCancelling);
             } else if evt.id == id_amb {
@@ -157,11 +241,13 @@ fn setup_tray(
         }
     });
 
-    Some(tray)
+    Some((tray, items))
 }
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
+    sony_mdr_core::i18n::set_system_korean(detect_system_korean());
+    sony_mdr_core::i18n::set_language_pref(prefs::load_language_pref());
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--test-live" {
@@ -184,13 +270,22 @@ fn main() -> eframe::Result<()> {
 
     let shared_tx: TrayActionSender = Arc::new(Mutex::new(None));
     let shared_ctx: SharedEguiCtx = Arc::new(Mutex::new(None));
+    let shared_in_tray = Arc::new(AtomicBool::new(start_in_tray));
     let (win_cmd_tx, win_cmd_rx) = mpsc::channel::<WindowCommand>();
 
     #[cfg(windows)]
-    single_instance.listen_for_show(win_cmd_tx.clone(), shared_ctx.clone());
+    single_instance.listen_for_show(win_cmd_tx.clone(), shared_ctx.clone(), shared_in_tray.clone());
 
     #[cfg(windows)]
-    let tray_icon = setup_tray(shared_tx.clone(), win_cmd_tx, shared_ctx.clone());
+    let (tray_icon, tray_menu) = match setup_tray(
+        shared_tx.clone(),
+        win_cmd_tx,
+        shared_ctx.clone(),
+        shared_in_tray.clone(),
+    ) {
+        Some((icon, items)) => (Some(icon), Some(items)),
+        None => (None, None),
+    };
 
     let icon_data = egui::IconData {
         rgba: APP_ICON_64_RGBA.to_vec(),
@@ -220,8 +315,11 @@ fn main() -> eframe::Result<()> {
                 shared_ctx,
                 win_cmd_rx,
                 start_in_tray,
+                shared_in_tray,
                 #[cfg(windows)]
                 tray_icon,
+                #[cfg(windows)]
+                tray_menu,
             );
             Ok(Box::new(SonyLightApp::new_with_hidden(
                 backend,
@@ -300,6 +398,7 @@ mod single_instance {
             &self,
             win_tx: Sender<WindowCommand>,
             shared_ctx: SharedEguiCtx,
+            in_tray: Arc<AtomicBool>,
         ) {
             let raw_event = self.event.0 as usize;
             std::thread::spawn(move || {
@@ -309,7 +408,7 @@ mod single_instance {
                     if wait != WAIT_OBJECT_0 {
                         break;
                     }
-                    show_main_window_win32(&win_tx, &shared_ctx);
+                    show_main_window_win32(&win_tx, &shared_ctx, &in_tray);
                 }
             });
         }
