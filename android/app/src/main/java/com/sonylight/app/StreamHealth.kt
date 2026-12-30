@@ -73,6 +73,42 @@ internal data class StreamHealth(
             fields[1] == "true" && fields[2] == "sink" && fields[4] == "STREAMING" &&
                 fields[5] == "CONNECTED" && fields[6] == "CONFIGURED"
 
+        // Keep this separate from parse(): a returning ACL is not proof of
+        // a usable profile and must never trigger a disconnect or cache flush.
+        fun rejoiningLink(lines: List<String>, pair: List<Bud>, target: String): Boolean {
+            if (pair.size != 2 || pair.any { it.connected != true || it.group < 0 ||
+                    it.group != pair.first().group } || pair.count { it.address == target } != 1) return false
+            val group = "Group (gID): ${pair.first().group}, Enabled, Active (confirmed)"
+            val section = lines.asSequence().dropWhile { "== Active Groups:" !in it }
+                .map { it.trim() }.dropWhile { group !in it }.drop(1)
+                .takeWhile { "Group (gID)" !in it && "PACS [" !in it }.toList()
+            if (section.none { it.startsWith("Current state: STREAMING ") && "target state: STREAMING " in it }
+                || section.none { it == "Configuration context type: MEDIA" || it == "Configuration context type: GAME" }
+                || section.none { it.matches(Regex("""Num of devices:\s*2 \(1 connected\)""")) }) return false
+            var current: String? = null
+            var peerStreaming = false
+            val seen = mutableSetOf<String>()
+            for (line in section) {
+                if ("Device [" in line) {
+                    val id = anyDevice.find(line)?.groupValues?.get(1) ?: return false
+                    current = pair.singleOrNull { id.length == 17 && it.address.endsWith(id.takeLast(5), true) }
+                        ?.address ?: return false
+                    if (!seen.add(current)) return false
+                    if (current == target) {
+                        val handle = Regex("""conn_id: \d+, acl_handle: (\d+)""").find(line)
+                            ?.groupValues?.get(1)?.toIntOrNull()
+                        if ("]: CONNECTED_AUTOCONNECT_GETTING_READY " !in line || ", Encrypted," !in line ||
+                            handle !in 0..0xeff) return false
+                    } else if (!device.containsMatchIn(line)) return false
+                }
+                if (row.matchEntire(line)?.groupValues?.let { isStreamingSink(it) } == true) {
+                    if (current == null || current == target) return false
+                    peerStreaming = true
+                }
+            }
+            return peerStreaming && seen.size == 2
+        }
+
         fun parse(lines: Sequence<String>, pair: List<Bud>): StreamHealth? {
             if (pair.size != 2 || pair[0].group < 0 ||
                 pair.any { it.group != pair[0].group || it.connected != true }) return null

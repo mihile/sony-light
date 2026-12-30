@@ -6,8 +6,10 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothLeAudio
+import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.companion.CompanionDeviceManager
+import android.content.AttributionSource
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioManager
@@ -15,9 +17,14 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.os.Build
 import android.os.Handler
+import android.os.IBinder
+import android.os.IInterface
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresApi
+import org.lsposed.hiddenapibypass.HiddenApiBypass
+import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuBinderWrapper
 import java.util.concurrent.TimeoutException
 
 private const val TAG = "SonyLightStream"
@@ -32,11 +39,22 @@ internal class StreamRecovery(
 ) {
     private val prefs = context.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE)
     private val policy = StreamPolicy()
+    private val intervalGuard = IntervalGuard()
     private var nextCheck = 0L
     private var wasPlaying = false
     private var lastRead = 0L
     private var blockedUntil = 0L
     private var lateSide: String? = null
+    private var rejoining: String? = null
+    private var rejoinConfirmed = false
+    private var interruptedSince = 0L
+    private var assist: BluetoothGatt? = null
+    private val stopAssist = Runnable { closeAssist() }
+    private var intervalGatt: BluetoothGatt? = null
+    private val stopIntervalGatt = Runnable { closeIntervalGatt() }
+    private val pendingIntervalTasks = mutableListOf<Runnable>()
+    private var hiddenApiExempted = false
+    private var earlyCheck = false
     private val check = Runnable { refresh() }
     private var current: List<BluetoothDevice> = emptyList()
     private var profile: BluetoothLeAudio? = null
@@ -64,7 +82,8 @@ internal class StreamRecovery(
     }
     private var unavailableServices: String? = null
     private fun coolingOff() = SystemClock.elapsedRealtime() < blockedUntil
-    val allowLinkProbe get() = enabled && !busy && unavailableServices == null && !coolingOff()
+    val allowLinkProbe get() = enabled && !busy && unavailableServices == null && !coolingOff() &&
+        rejoining == null && assist == null
 
     fun pairAddresses(): Pair<String, String>? =
         snapshot?.let { it.left to it.right } ?: knownPair
@@ -73,7 +92,11 @@ internal class StreamRecovery(
         get() = prefs.getBoolean("stream_recovery", true)
         set(value) {
             prefs.edit().putBoolean("stream_recovery", value).apply()
-            worker.post { nextCheck = 0; refresh() }
+            worker.post {
+                if (!value) cancelIntervalUnlock()
+                nextCheck = 0
+                refresh()
+            }
         }
 
     fun hasDiagnostics() = context.checkSelfPermission(Manifest.permission.DUMP) ==
@@ -99,7 +122,28 @@ internal class StreamRecovery(
 
     private val history = LinkHistory(java.io.File(context.noBackupFilesDir, "xm6-links.log"))
     @Volatile private var failedLink: Pair<String, Long>? = null
+    @Volatile private var syncFailedLink: Pair<String, Long>? = null
     fun recentFailure(): String? = failedLink?.takeIf { SystemClock.elapsedRealtime() < it.second }?.first
+    private fun recentSyncFailure(): String? = syncFailedLink?.takeIf { SystemClock.elapsedRealtime() < it.second }?.first
+
+    // Samsung can keep both Java profiles CONNECTED for the entire radio loss.
+    // An ACL broadcast must invalidate the 30 s steady-playback timer too.
+    fun aclChanged(address: String, connected: Boolean) {
+        if (busy || current.none { it.address.equals(address, true) }) return
+        if (!connected) {
+            closeIntervalGatt()
+        } else if (enabled) {
+            intervalGuard.onSingleAcl(address, observedLinks)?.let { scheduleIntervalUnlock(it) }
+        }
+        if (!wasPlaying) return
+        snapshot = null
+        closeAssist()
+        if (!enabled || !hasDiagnostics() || coolingOff()) return
+        val now = SystemClock.elapsedRealtime()
+        nextCheck = maxOf(lastRead + 1000, now + 350)
+        worker.removeCallbacks(check)
+        worker.postDelayed(check, nextCheck - now)
+    }
 
     // A Java-only one-sided dropout is handled separately from StreamPolicy.
     // Recheck at the point of action, since its 4 s timer can beat settledLinks.
@@ -131,6 +175,8 @@ internal class StreamRecovery(
 
     /** No raw dump is saved. Parse the active table separately from the event history. */
     private fun read(pair: List<Bud>): Pair<StreamHealth?, Pair<String, String>?> {
+        rejoining = null
+        rejoinConfirmed = false
         if (!hasDiagnostics() || coolingOff()) return null to null
         val started = SystemClock.elapsedRealtime()
         return runCatching {
@@ -147,9 +193,22 @@ internal class StreamRecovery(
                 if (mapping != null) {
                     runCatching {
                         val failed = history.collect(reader.lineSequence(), mapping, pair.first().group)
-                        failedLink = failed?.let { it to (SystemClock.elapsedRealtime() + 30000) }
+                        val expiry = SystemClock.elapsedRealtime() + 30000
+                        failedLink = failed?.let { it to expiry }
+                        syncFailedLink = history.syncFailed?.let { it to expiry }
                         if (lateSide != history.lateSide) Log.i(TAG, "Late join side=${history.lateSide}")
                         lateSide = history.lateSide
+                        if (health == null && sides != null) {
+                            rejoining = history.rejoining
+                            rejoinConfirmed = rejoining?.let { StreamHealth.rejoiningLink(lines, pair, it) } == true
+                        }
+                        if (enabled && !busy && observedLinks.size == 2) {
+                            intervalGuard.observeDrift(
+                                observedLinks,
+                                history.latestHarmonicParam,
+                                history.latestGmsConnect
+                            )?.let { scheduleIntervalUnlock(it) }
+                        }
                     }.onFailure { Log.w(TAG, "Link history unavailable: ${it.javaClass.simpleName}") }
                 }
                 if (SystemClock.elapsedRealtime() - started >= 3500) throw TimeoutException()
@@ -163,12 +222,20 @@ internal class StreamRecovery(
                 Log.w(TAG, "ASE sample deadline")
             } else Log.w(TAG, "Bluetooth diagnostics unavailable: ${it.javaClass.simpleName}")
         }
-            .getOrElse { null to null }.also { (health, sides) ->
+            .getOrElse {
+                rejoining = null
+                rejoinConfirmed = false
+                null to null
+            }.also { (health, sides) ->
                 Log.i(TAG, "ASE left=${health?.leftPlaying} right=${health?.rightPlaying} media=${health?.media} pair=${sides != null} ms=${SystemClock.elapsedRealtime()-started}")
             }
     }
 
     private fun cancelDetection() {
+        closeAssist()
+        interruptedSince = 0L
+        rejoining = null
+        rejoinConfirmed = false
         worker.removeCallbacks(check)
         policy.observe(SystemClock.elapsedRealtime(), null)
         policy.endPlayback()
@@ -178,9 +245,12 @@ internal class StreamRecovery(
 
     fun reset() {
         worker.removeCallbacks(settledLinks)
+        cancelIntervalUnlock()
+        intervalGuard.reset()
         observedLinks = emptySet()
         lateSide = null
         failedLink = null
+        syncFailedLink = null
         unavailableServices = null
         speakerRoute = false
         cancelDetection()
@@ -210,6 +280,10 @@ internal class StreamRecovery(
             observedLinks = links
             worker.removeCallbacks(settledLinks)
             worker.postDelayed(settledLinks, 8000)
+            if (links.size < 2) cancelIntervalUnlock()
+            intervalGuard.onLinksChanged(links)?.let { plan ->
+                if (enabled) scheduleIntervalUnlock(plan)
+            }
         }
         if (busy) return
         speakerRoute = onSpeaker(pair, charging)
@@ -274,6 +348,7 @@ internal class StreamRecovery(
         }
         if (!wasPlaying) {
             wasPlaying = true
+            earlyCheck = true
             status = AppLocale.tr("휴대폰 LE 오디오 전송 확인 중", "Checking phone LE Audio stream", context)
             nextCheck = now + 900
         }
@@ -294,14 +369,31 @@ internal class StreamRecovery(
         snapshot = health
         if (sides != null) knownPair = sides
         if (health?.stereo == true) unavailableServices = null
+        val interrupted = rejoining
+        if (interrupted == null || !enabled) {
+            interruptedSince = 0L
+            closeAssist()
+        } else {
+            if (interruptedSince == 0L) {
+                interruptedSince = time
+                Log.i(TAG, "CIS lost to link timeout side=${if (interrupted == knownPair?.first) "L" else "R"}")
+            }
+            if (rejoinConfirmed && time - interruptedSince >= 1500L && unavailableServices == null) {
+                runCatching { assistRejoin(interrupted) }
+                    .onFailure { Log.w(TAG, "Rejoin assist unavailable: ${it.javaClass.simpleName}") }
+            }
+        }
         val missing = health?.missing
-        val target = policy.observe(time, health.takeIf { enabled })
+        val target = policy.observe(time, health.takeIf { enabled && interrupted == null })
         val alreadyTried = missing != null && policy.alreadyTried(missing)
         val elapsed = time - prefs.getLong("stream_attempt", -90000L)
         val coolingDown = elapsed in 0L..89999L
         status = when {
             unavailableServices != null -> serviceWarning()
             coolingOff() -> AppLocale.tr("블루투스 응답 지연 · 자동 복구 대기 중", "Bluetooth response delayed · auto recovery paused", context)
+            interrupted != null && enabled -> if (interrupted == knownPair?.first)
+                AppLocale.tr("왼쪽 무선 연결 끊김 · 오디오 복귀 확인 중", "Left link lost · checking audio recovery", context)
+                else AppLocale.tr("오른쪽 무선 연결 끊김 · 오디오 복귀 확인 중", "Right link lost · checking audio recovery", context)
             health == null -> AppLocale.tr("연결 상태 확인 대기 중", "Waiting to verify link state", context)
             health.stereo && lateSide != null -> delayedJoinStatus()
             health.stereo -> AppLocale.tr("휴대폰에서 양쪽 전송 중", "Phone streaming stereo", context)
@@ -319,9 +411,12 @@ internal class StreamRecovery(
         }
         // Fast confirmation on a mismatch. Avoid frequent system dumps in steady playback.
         val delay = when {
+            coolingOff() -> (blockedUntil - time).coerceIn(1000L, 30000L)
+            interrupted != null && enabled -> if (time - interruptedSince < 9000L) 2000L else 4500L
             policy.recheckSetup(health) -> 1500L
             health?.detachedProfile != null || health?.absentLink != null || !enabled || unavailableServices != null -> 30000L
             health?.stereo == true && policy.verifying -> 4000L
+            health?.stereo == true && earlyCheck -> 7000L
             missing != null && coolingDown && !alreadyTried -> (90000L - elapsed).coerceIn(1000L, 30000L)
             missing != null && !alreadyTried && target == null -> 2000L
             health?.leftPlaying == true && health.rightPlaying == true -> 30000L
@@ -329,8 +424,205 @@ internal class StreamRecovery(
             !health.media -> 20000L
             else -> 30000L
         }
+        if (health?.stereo == true) earlyCheck = false
         nextCheck = time + delay
         worker.postDelayed(check, delay)
+    }
+
+    private fun closeAssist() {
+        worker.removeCallbacks(stopAssist)
+        val old = assist ?: return
+        assist = null
+        runCatching { old.close() }
+    }
+
+    private fun closeIntervalGatt() {
+        worker.removeCallbacks(stopIntervalGatt)
+        val old = intervalGatt ?: return
+        intervalGatt = null
+        runCatching { old.close() }
+    }
+
+    private fun cancelIntervalUnlock() {
+        for (task in pendingIntervalTasks) worker.removeCallbacks(task)
+        pendingIntervalTasks.clear()
+        closeIntervalGatt()
+    }
+
+    private fun scheduleIntervalUnlock(plan: IntervalGuard.Plan) {
+        if (plan.reason == "connect") {
+            for (task in pendingIntervalTasks) worker.removeCallbacks(task)
+            pendingIntervalTasks.clear()
+        }
+        val spacingMs = 1900L
+        plan.targets.forEachIndexed { idx, address ->
+            lateinit var task: Runnable
+            task = Runnable {
+                pendingIntervalTasks.remove(task)
+                requestBalancedPreventive(address, plan.reason)
+                if (idx == plan.targets.lastIndex && plan.reason == "connect") {
+                    intervalGuard.nextFollowUp(observedLinks)?.let { followUp ->
+                        if (enabled) scheduleIntervalUnlock(followUp)
+                    }
+                }
+            }
+            pendingIntervalTasks.add(task)
+            worker.postDelayed(task, plan.delayMs + idx * spacingMs)
+        }
+    }
+
+    private fun ensureBluetoothHiddenApi() {
+        if (!hiddenApiExempted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            hiddenApiExempted = true
+            runCatching { HiddenApiBypass.addHiddenApiExemptions("Landroid/bluetooth/") }
+                .onFailure { Log.w(TAG, "HiddenApiBypass failed: ${it.message}") }
+        }
+    }
+
+    /**
+     * Request exact 50 ms (40 * 1.25 ms), latency=0, supervision=5000 ms on an
+     * already-live ACL. Avoids Samsung's CONNECTION_PRIORITY_BALANCED preset
+     * (30-50 ms, latency=5) which lets the controller pick 30 ms / 45 ms harmonics
+     * of Windows' 15 ms CIS interval and adds 5-event peripheral latency.
+     */
+    private fun requestExactInterval50ms(g: BluetoothGatt, address: String, reason: String): Boolean {
+        ensureBluetoothHiddenApi()
+        val intType = Int::class.javaPrimitiveType
+        // 1. Direct hidden API call (works on builds requiring only BLUETOOTH_CONNECT).
+        val direct = runCatching {
+            val m = BluetoothGatt::class.java.getDeclaredMethod(
+                "requestLeConnectionUpdate",
+                intType, intType, intType, intType, intType, intType
+            ).apply { isAccessible = true }
+            m.invoke(g, 40, 40, 0, 500, 0, 0) as? Boolean ?: false
+        }
+        if (direct.getOrDefault(false)) {
+            intervalGuard.markEnforced(history.formatStamp())
+            Log.i(TAG, "Exact 50ms request via=direct reason=$reason bud=${address.takeLast(5)} sent=true")
+            return true
+        }
+        val directErr = direct.exceptionOrNull()?.let { it.cause ?: it }
+        Log.i(TAG, "Exact 50ms direct unavailable reason=$reason bud=${address.takeLast(5)} err=${directErr?.javaClass?.simpleName}:${directErr?.message}")
+
+        // 2. Privileged Shizuku fallback (wraps BluetoothGatt's IBluetoothGatt binder).
+        val shizukuReady = runCatching {
+            Shizuku.pingBinder() && !Shizuku.isPreV11() &&
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!shizukuReady) return false
+
+        val viaShizuku = runCatching {
+            val svcField = BluetoothGatt::class.java.getDeclaredField("mService").apply { isAccessible = true }
+            val ifField = BluetoothGatt::class.java.getDeclaredField("mClientIf").apply { isAccessible = true }
+            val rawSvc = svcField.get(g) as? IInterface ?: error("mService null")
+            val clientIf = ifField.getInt(g)
+            if (clientIf <= 0) error("clientIf=$clientIf")
+            val wrapped: IBinder = ShizukuBinderWrapper(rawSvc.asBinder())
+            val stubCls = Class.forName("android.bluetooth.IBluetoothGatt\$Stub")
+            val privSvc = stubCls.getMethod("asInterface", IBinder::class.java).invoke(null, wrapped)
+                ?: error("asInterface null")
+            val uid = Shizuku.getUid()
+            val attr = AttributionSource.Builder(uid)
+                .setPackageName(ShizukuCodec.attributionPackageForUid(uid))
+                .build()
+            val method = privSvc.javaClass.declaredMethods.firstOrNull {
+                it.name == "leConnectionUpdate"
+            } ?: error("leConnectionUpdate not found")
+            method.isAccessible = true
+            val params = method.parameterTypes
+            val args: Array<Any> = when (params.size) {
+                9 -> arrayOf(clientIf, address, 40, 40, 0, 500, 0, 0, attr)
+                8 -> arrayOf(clientIf, address, 40, 40, 0, 500, 0, 0)
+                else -> error("unexpected leConnectionUpdate arity=${params.size}")
+            }
+            method.invoke(privSvc, *args)
+            true
+        }
+        if (viaShizuku.getOrDefault(false)) {
+            intervalGuard.markEnforced(history.formatStamp())
+            Log.i(TAG, "Exact 50ms request via=shizuku reason=$reason bud=${address.takeLast(5)} sent=true")
+            return true
+        }
+        val shizukuErr = viaShizuku.exceptionOrNull()?.let { it.cause ?: it }
+        Log.w(TAG, "Exact 50ms shizuku failed reason=$reason bud=${address.takeLast(5)} err=${shizukuErr?.javaClass?.simpleName}:${shizukuErr?.message}")
+        return false
+    }
+
+    // Attach briefly to an already-live ACL and request exact 50 ms (latency=0)
+    // to break harmonic phase-lock with Windows' 15 ms CIS (30 = 2x15, 45 = 3x15)
+    // and clear GMS's latency=5 override. Never discover services, refresh cache,
+    // disconnect, or page an offline bud.
+    private fun requestBalancedPreventive(address: String, reason: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (assist != null || audio.mode != AudioManager.MODE_NORMAL ||
+            !intervalGuard.shouldSend(
+                address, now, enabled, busy, BluetoothBridge.budCharging,
+                rejoining != null, unavailableServices, recentSyncFailure(), reason
+            )) return
+        val device = current.singleOrNull { it.address.equals(address, true) } ?: return
+        val manager = context.getSystemService(BluetoothManager::class.java)
+        if (manager.getConnectionState(device, BluetoothProfile.GATT) != BluetoothProfile.STATE_CONNECTED) return
+        closeIntervalGatt()
+        intervalGuard.markSent(address, now)
+        val callback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                worker.post {
+                    if (intervalGatt !== g) return@post
+                    if (status != BluetoothGatt.GATT_SUCCESS || newState != BluetoothProfile.STATE_CONNECTED ||
+                        !enabled || busy || BluetoothBridge.budCharging ||
+                        (rejoining != null && reason != "acl") ||
+                        unavailableServices != null || audio.mode != AudioManager.MODE_NORMAL) {
+                        closeIntervalGatt()
+                        return@post
+                    }
+                    val sent = requestExactInterval50ms(g, address, reason)
+                    worker.removeCallbacks(stopIntervalGatt)
+                    if (sent) worker.postDelayed(stopIntervalGatt, 1500) else closeIntervalGatt()
+                }
+            }
+        }
+        intervalGatt = runCatching {
+            device.connectGatt(context, true, callback, BluetoothDevice.TRANSPORT_LE)
+        }.getOrNull()
+        if (intervalGatt != null) worker.postDelayed(stopIntervalGatt, 3000)
+    }
+
+    // Attach only to an already encrypted, returning ACL. Never disconnect the
+    // working ear, discover services, refresh the cache or send a media command.
+    private fun assistRejoin(address: String) {
+        cancelIntervalUnlock()
+        val now = SystemClock.elapsedRealtime()
+        if (assist != null || now - prefs.getLong("stream_rejoin", -90000L) in 0L..89999L ||
+            BluetoothBridge.budCharging || busy) return
+        val device = current.singleOrNull { it.address == address } ?: return
+        val manager = context.getSystemService(BluetoothManager::class.java)
+        if (manager.getConnectionState(device, BluetoothProfile.GATT) != BluetoothProfile.STATE_CONNECTED) return
+        prefs.edit().putLong("stream_rejoin", now).apply()
+        val callback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                worker.post {
+                    if (assist !== g) return@post
+                    if (status != BluetoothGatt.GATT_SUCCESS || newState != BluetoothProfile.STATE_CONNECTED ||
+                        !enabled || busy || BluetoothBridge.budCharging || rejoining != address ||
+                        !rejoinConfirmed || SystemClock.elapsedRealtime() - now > 1500 ||
+                        !audio.isMusicActive || audio.mode != AudioManager.MODE_NORMAL ||
+                        audio.getAudioDevicesForAttributes(media).none { out ->
+                            out.type == AudioDeviceInfo.TYPE_BLE_HEADSET &&
+                                current.any { it.address.equals(out.address, true) }
+                        }) {
+                        closeAssist()
+                        return@post
+                    }
+                    val sent = requestExactInterval50ms(g, address, "rejoin")
+                    Log.i(TAG, "Rejoin balanced request sent=$sent")
+                    if (!sent) closeAssist()
+                }
+            }
+        }
+        assist = runCatching {
+            device.connectGatt(context, true, callback, BluetoothDevice.TRANSPORT_LE)
+        }.getOrNull()
+        if (assist != null) worker.postDelayed(stopAssist, 3500)
     }
 
     fun manual(address: String, done: (Boolean) -> Unit) {
@@ -433,6 +725,7 @@ internal class StreamRecovery(
         // Rediscovery can still return a control-only database. Never infer
         // that either audio stream recovered from a GATT or Java result.
         policy.markAttempted(address)
+        cancelIntervalUnlock()
         busy = true
         snapshot = null
         status = if (both) AppLocale.tr("휴대폰 양쪽 재연결 중", "Reconnecting both earbuds on phone", context)

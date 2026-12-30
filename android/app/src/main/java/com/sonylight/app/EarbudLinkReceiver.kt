@@ -68,9 +68,14 @@ class EarbudLinkReceiver : BroadcastReceiver() {
         if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
             // Updating the APK also kills the playback callback. Resume the
             // existing monitor without opening the UI or taking MDR control.
-            if (context.getSystemService(AudioManager::class.java).isMusicActive &&
-                context.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE)
-                    .getBoolean("stream_recovery", true)) {
+            val recoveryOn = context.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE)
+                .getBoolean("stream_recovery", true)
+            val xm6Live = runCatching {
+                context.getSystemService(BluetoothManager::class.java)
+                    ?.getConnectedDevices(BluetoothProfile.GATT).orEmpty()
+                    .any { it.isXm6() }
+            }.getOrDefault(false)
+            if (recoveryOn && (context.getSystemService(AudioManager::class.java).isMusicActive || xm6Live)) {
                 start(context).refresh()
                 val pending = goAsync()
                 Handler(context.mainLooper).postDelayed({ pending.finish() }, 8500)
@@ -101,6 +106,7 @@ class EarbudLinkReceiver : BroadcastReceiver() {
         }
         val cold = monitor == null
         val watcher = start(context)
+        watcher.aclChanged(bud.address, intent.action == BluetoothDevice.ACTION_ACL_CONNECTED)
         watcher.refresh()
         if (cold) {
             // Give a cold process a bounded window for the other bud to join.
@@ -180,6 +186,10 @@ private class StereoMonitor(private val context: Context) {
     fun refresh() {
         // Coalesce the burst of ACL, profile and player notifications without starvation.
         if (!worker.hasCallbacks(event)) worker.postDelayed(event, 300)
+    }
+
+    fun aclChanged(address: String, connected: Boolean) {
+        worker.post { streams.aclChanged(address, connected) }
     }
 
     private fun reset() {

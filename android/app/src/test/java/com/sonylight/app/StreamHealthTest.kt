@@ -7,6 +7,23 @@ class StreamHealthTest {
     private val left = Bud("00:12:34:56:AA:01", 7, true)
     private val right = Bud("00:12:34:56:AA:02", 7, true)
     private val pair = listOf(right, left)
+
+    @Test fun onlyTouchAnEncryptedReturningAclWithLivePeer() {
+        val returning = dump().replace("2 (2 connected)", "2 (1 connected)")
+            .replace("aa:01]: CONNECTED (0x01), Encrypted",
+                "aa:01]: CONNECTED_AUTOCONNECT_GETTING_READY (0x08), Encrypted, conn_id: 232, acl_handle: 19, mtu: 512")
+        fun accepts(body: String) = StreamHealth.rejoiningLink(body.lines(), pair, left.address)
+        assertTrue(accepts(returning))
+        assertTrue(accepts(returning.replace("(0x08)", "(0x80)")))
+        assertFalse(accepts(returning.replace("acl_handle: 19", "acl_handle: 65535")))
+        assertFalse(accepts(returning.replace(", Encrypted", "")))
+        assertFalse(accepts(returning.replace("conn_id: 232", "conn_id: -1")))
+        assertFalse(accepts(returning.replace("MEDIA", "CONVERSATIONAL")))
+        assertFalse(accepts(returning.replace(on, off)))
+        assertFalse(accepts(returning.replace("gID): 7", "gID): 2")))
+        assertFalse(accepts(dump(on, on)))
+        assertFalse(StreamHealth.rejoiningLink(returning.lines(), pair, right.address))
+    }
     private val off = "false sink 255 / 65535 0 0 0 IDLE (0x00) IDLE (0x00) IDLE (0x00)"
     private val on = "true sink 1 / 3 120 20 5 STREAMING (0x04) CONNECTED (0x02) CONFIGURED (0x02)"
     private fun ear(side: String, suffix: String, state: String) = """

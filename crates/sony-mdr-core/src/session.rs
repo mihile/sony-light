@@ -14,7 +14,13 @@ const ACK_TIMEOUT: Duration = Duration::from_millis(1200);
 const ACK_TIMEOUT_RFCOMM: Duration = Duration::from_millis(2500);
 const XM6_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
 const IDLE_SYNC_INTERVAL: Duration = Duration::from_secs(6);
-const XM6_STATUS_TIMEOUT: Duration = Duration::from_millis(240);
+// On the phone, the observed XM6 control link negotiated a 50 ms interval
+// and peripheral latency 5. Even one wake interval can exceed 240 ms.
+// Allow two such intervals and scheduling slack for a read/ACK exchange.
+const fn xm6_status_timeout(android: bool) -> Duration {
+    Duration::from_millis(if android { 750 } else { 240 })
+}
+const XM6_STATUS_TIMEOUT: Duration = xm6_status_timeout(cfg!(target_os = "android"));
 const MAX_RETRIES: u8 = 2;
 
 #[derive(Debug)]
@@ -1147,11 +1153,7 @@ impl MdrSession {
             && self.pending_switch_verify.is_none();
         let ack_timeout = self.ack_timeout();
         if let Some(ref mut inflight) = self.in_flight {
-            let status_read = polling && matches!(
-                (inflight.packet.data_type, inflight.packet.payload.as_slice()),
-                (DataType::DataMdr, [v2::t1::cmd::NCASM_GET_PARAM, _])
-                    | (DataType::DataMdrNo2, [v2::t2::cmd::PERI_GET_PARAM, _])
-            );
+            let status_read = polling && is_idle_status_read(&inflight.packet);
             let timeout = if status_read {
                 XM6_STATUS_TIMEOUT
             } else {
@@ -2543,6 +2545,14 @@ mod xm6_tests {
         assert_eq!(reply, vec![pack_ack(0)]);
         assert!(s.pending_reconnect.is_none());
         assert!(s.pending_switch_verify.is_some());
+    }
+
+    #[test]
+    fn android_status_wait_covers_two_peripheral_wake_intervals() {
+        let wake = Duration::from_millis(50 * (5 + 1));
+        assert!(xm6_status_timeout(true) > wake * 2);
+        assert!(xm6_status_timeout(true) < ACK_TIMEOUT);
+        assert_eq!(xm6_status_timeout(false), Duration::from_millis(240));
     }
 
     fn polled_xm6() -> MdrSession {
