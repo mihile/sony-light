@@ -9,7 +9,6 @@ import android.bluetooth.BluetoothLeAudio
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.companion.CompanionDeviceManager
-import android.content.AttributionSource
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioManager
@@ -17,14 +16,9 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.os.Build
 import android.os.Handler
-import android.os.IBinder
-import android.os.IInterface
 import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresApi
-import org.lsposed.hiddenapibypass.HiddenApiBypass
-import rikka.shizuku.Shizuku
-import rikka.shizuku.ShizukuBinderWrapper
 import java.util.concurrent.TimeoutException
 
 private const val TAG = "SonyLightStream"
@@ -53,7 +47,6 @@ internal class StreamRecovery(
     private var intervalGatt: BluetoothGatt? = null
     private val stopIntervalGatt = Runnable { closeIntervalGatt() }
     private val pendingIntervalTasks = mutableListOf<Runnable>()
-    private var hiddenApiExempted = false
     private var earlyCheck = false
     private val check = Runnable { refresh() }
     private var current: List<BluetoothDevice> = emptyList()
@@ -471,14 +464,6 @@ internal class StreamRecovery(
         }
     }
 
-    private fun ensureBluetoothHiddenApi() {
-        if (!hiddenApiExempted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            hiddenApiExempted = true
-            runCatching { HiddenApiBypass.addHiddenApiExemptions("Landroid/bluetooth/") }
-                .onFailure { Log.w(TAG, "HiddenApiBypass failed: ${it.message}") }
-        }
-    }
-
     /**
      * Request exact 50 ms (40 * 1.25 ms), latency=0, supervision=5000 ms on an
      * already-live ACL. Avoids Samsung's CONNECTION_PRIORITY_BALANCED preset
@@ -486,66 +471,9 @@ internal class StreamRecovery(
      * of Windows' 15 ms CIS interval and adds 5-event peripheral latency.
      */
     private fun requestExactInterval50ms(g: BluetoothGatt, address: String, reason: String): Boolean {
-        ensureBluetoothHiddenApi()
-        val intType = Int::class.javaPrimitiveType
-        // 1. Direct hidden API call (works on builds requiring only BLUETOOTH_CONNECT).
-        val direct = runCatching {
-            val m = BluetoothGatt::class.java.getDeclaredMethod(
-                "requestLeConnectionUpdate",
-                intType, intType, intType, intType, intType, intType
-            ).apply { isAccessible = true }
-            m.invoke(g, 40, 40, 0, 500, 0, 0) as? Boolean ?: false
-        }
-        if (direct.getOrDefault(false)) {
-            intervalGuard.markEnforced(history.formatStamp())
-            Log.i(TAG, "Exact 50ms request via=direct reason=$reason bud=${address.takeLast(5)} sent=true")
-            return true
-        }
-        val directErr = direct.exceptionOrNull()?.let { it.cause ?: it }
-        Log.i(TAG, "Exact 50ms direct unavailable reason=$reason bud=${address.takeLast(5)} err=${directErr?.javaClass?.simpleName}:${directErr?.message}")
-
-        // 2. Privileged Shizuku fallback (wraps BluetoothGatt's IBluetoothGatt binder).
-        val shizukuReady = runCatching {
-            Shizuku.pingBinder() && !Shizuku.isPreV11() &&
-                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        }.getOrDefault(false)
-        if (!shizukuReady) return false
-
-        val viaShizuku = runCatching {
-            val svcField = BluetoothGatt::class.java.getDeclaredField("mService").apply { isAccessible = true }
-            val ifField = BluetoothGatt::class.java.getDeclaredField("mClientIf").apply { isAccessible = true }
-            val rawSvc = svcField.get(g) as? IInterface ?: error("mService null")
-            val clientIf = ifField.getInt(g)
-            if (clientIf <= 0) error("clientIf=$clientIf")
-            val wrapped: IBinder = ShizukuBinderWrapper(rawSvc.asBinder())
-            val stubCls = Class.forName("android.bluetooth.IBluetoothGatt\$Stub")
-            val privSvc = stubCls.getMethod("asInterface", IBinder::class.java).invoke(null, wrapped)
-                ?: error("asInterface null")
-            val uid = Shizuku.getUid()
-            val attr = AttributionSource.Builder(uid)
-                .setPackageName(ShizukuCodec.attributionPackageForUid(uid))
-                .build()
-            val method = privSvc.javaClass.declaredMethods.firstOrNull {
-                it.name == "leConnectionUpdate"
-            } ?: error("leConnectionUpdate not found")
-            method.isAccessible = true
-            val params = method.parameterTypes
-            val args: Array<Any> = when (params.size) {
-                9 -> arrayOf(clientIf, address, 40, 40, 0, 500, 0, 0, attr)
-                8 -> arrayOf(clientIf, address, 40, 40, 0, 500, 0, 0)
-                else -> error("unexpected leConnectionUpdate arity=${params.size}")
-            }
-            method.invoke(privSvc, *args)
-            true
-        }
-        if (viaShizuku.getOrDefault(false)) {
-            intervalGuard.markEnforced(history.formatStamp())
-            Log.i(TAG, "Exact 50ms request via=shizuku reason=$reason bud=${address.takeLast(5)} sent=true")
-            return true
-        }
-        val shizukuErr = viaShizuku.exceptionOrNull()?.let { it.cause ?: it }
-        Log.w(TAG, "Exact 50ms shizuku failed reason=$reason bud=${address.takeLast(5)} err=${shizukuErr?.javaClass?.simpleName}:${shizukuErr?.message}")
-        return false
+        val sent = LeConnectionParams.requestExact(g, address, 40, 0, 500, reason, TAG)
+        if (sent) intervalGuard.markEnforced(history.formatStamp())
+        return sent
     }
 
     // Attach briefly to an already-live ACL and request exact 50 ms (latency=0)

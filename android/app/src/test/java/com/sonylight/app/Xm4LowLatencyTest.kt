@@ -81,4 +81,18 @@ class Xm4LowLatencyTest {
         assertTrue(Xm4LowLatency.shouldHandleAclBurst(nowMs = 13_000L, lastHandledMs = 10_000L))
         assertTrue(Xm4LowLatency.shouldHandleAclBurst(nowMs = 500L, lastHandledMs = 10_000L))
     }
+
+    @Test fun xm4AclTuneUsesNonHarmonic95msAndEnforcesCooldownAndAudioMode() {
+        // 76 * 1.25 ms = 95.0 ms -> non-harmonic (5.0 ms remainder) with 7.5 ms, 10.0 ms, and 15.0 ms CIS.
+        assertEquals(76, Xm4LowLatency.XM4_ACL_INTERVAL_UNITS)
+        assertEquals(0, Xm4LowLatency.XM4_ACL_LATENCY)
+        assertEquals("95ms", LeConnectionParams.formatIntervalMs(Xm4LowLatency.XM4_ACL_INTERVAL_UNITS))
+        assertEquals("50ms", LeConnectionParams.formatIntervalMs(40))
+        assertEquals("7.5ms", LeConnectionParams.formatIntervalMs(6))
+
+        assertTrue(Xm4LowLatency.shouldTuneAcl(nowMs = 20_000L, lastTunedMs = 0L, inNormalAudioMode = true))
+        assertFalse(Xm4LowLatency.shouldTuneAcl(nowMs = 20_000L, lastTunedMs = 0L, inNormalAudioMode = false))
+        assertFalse(Xm4LowLatency.shouldTuneAcl(nowMs = 34_999L, lastTunedMs = 20_000L, inNormalAudioMode = true))
+        assertTrue(Xm4LowLatency.shouldTuneAcl(nowMs = 35_000L, lastTunedMs = 20_000L, inNormalAudioMode = true))
+    }
 }

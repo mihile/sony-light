@@ -70,13 +70,24 @@ class EarbudLinkReceiver : BroadcastReceiver() {
             // existing monitor without opening the UI or taking MDR control.
             val recoveryOn = context.getSharedPreferences("sony_light_prefs", Context.MODE_PRIVATE)
                 .getBoolean("stream_recovery", true)
-            val xm6Live = runCatching {
+            val connectedGatt = runCatching {
                 context.getSystemService(BluetoothManager::class.java)
                     ?.getConnectedDevices(BluetoothProfile.GATT).orEmpty()
-                    .any { it.isXm6() }
-            }.getOrDefault(false)
+            }.getOrDefault(emptyList())
+            val xm6Live = connectedGatt.any { it.isXm6() }
+            val xm4Live = connectedGatt.any {
+                Xm4LowLatency.isXm4LeName(it.name) || BluetoothBridge.isKnownXm4LeMac(context, it.address)
+            }
+            var keepAlive = false
             if (recoveryOn && (context.getSystemService(AudioManager::class.java).isMusicActive || xm6Live)) {
                 start(context).refresh()
+                keepAlive = true
+            }
+            if (xm4Live) {
+                Xm4LowLatency.scheduleAclTune(context, "replaced", delayMs = 1_500L)
+                keepAlive = true
+            }
+            if (keepAlive) {
                 val pending = goAsync()
                 Handler(context.mainLooper).postDelayed({ pending.finish() }, 8500)
             }
@@ -93,6 +104,8 @@ class EarbudLinkReceiver : BroadcastReceiver() {
         ) {
             if (intent.action == BluetoothDevice.ACTION_ACL_CONNECTED) {
                 Xm4LowLatency.onXm4AclConnected(context)
+                val pending = goAsync()
+                Handler(context.mainLooper).postDelayed({ pending.finish() }, 8500)
             } else {
                 BluetoothBridge.markLeBridgeDirty()
                 Xm4LowLatency.onXm4AclDisconnected(context)

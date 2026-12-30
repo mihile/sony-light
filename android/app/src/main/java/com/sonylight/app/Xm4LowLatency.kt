@@ -8,6 +8,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothLeAudio
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
@@ -15,6 +17,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -48,8 +51,23 @@ internal object Xm4LowLatency {
     private const val NOTIF_PROMPT_ID = 4102
     private const val FOREGROUND_SETTLE_MS = 220L
     internal const val ACL_BURST_DEBOUNCE_MS = 3_000L
+    // Exact 95.0 ms (76 * 1.25 ms), latency=0, supervision=5000 ms:
+    // non-harmonic with 7.5 ms, 10.0 ms, and 15.0 ms CIS (5.0 ms phase shift on all three)
+    // and cuts ACL frequency 3.16x vs Android's 30.0 ms lock so XM4's Partner->Agent
+    // inter-bud link (left-touch ANC/Ambient) is not starved during 7.5 ms Low Latency streaming.
+    internal const val XM4_ACL_INTERVAL_UNITS = 76
+    internal const val XM4_ACL_LATENCY = 0
+    internal const val XM4_ACL_SUPERVISION_UNITS = 500
+    internal const val ACL_TUNE_DELAY_MS = 2_500L
+    internal const val ACL_TUNE_FOLLOWUP_DELAY_MS = 10_500L
+    internal const val ACL_TUNE_SPACING_MS = 1_800L
+    internal const val ACL_TUNE_COOLDOWN_MS = 15_000L
 
     @Volatile private var lastAclHandledMs: Long = 0L
+    private var activeAclGatt: BluetoothGatt? = null
+    private val pendingAclTasks = mutableListOf<Runnable>()
+    private val lastAclTunedAt = mutableMapOf<String, Long>()
+    private val stopAclGatt = Runnable { closeAclGatt() }
 
     private val xm4LePattern = Regex("""^WF-1000XM4\s*\(LE Audio\)(?:_[LR])?$""", RegexOption.IGNORE_CASE)
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -88,6 +106,14 @@ internal object Xm4LowLatency {
         lastHandledMs: Long,
         debounceMs: Long = ACL_BURST_DEBOUNCE_MS
     ): Boolean = lastHandledMs <= 0L || nowMs < lastHandledMs || nowMs - lastHandledMs >= debounceMs
+
+    internal fun shouldTuneAcl(
+        nowMs: Long,
+        lastTunedMs: Long,
+        inNormalAudioMode: Boolean,
+        cooldownMs: Long = ACL_TUNE_COOLDOWN_MS
+    ): Boolean = inNormalAudioMode &&
+        (lastTunedMs <= 0L || nowMs < lastTunedMs || nowMs - lastTunedMs >= cooldownMs)
 
     internal fun isHelperInstalled(context: Context): Boolean = runCatching {
         context.packageManager.getPackageInfo(HELPER_PKG, 0)
@@ -159,6 +185,7 @@ internal object Xm4LowLatency {
         mainHandler.postDelayed({
             if (isXm4LeConnected(appCtx)) {
                 armFromForeground(appCtx, pendingConnect = false)
+                scheduleAclTune(appCtx, "foreground", delayMs = 1_000L)
             } else if (isXm6LeConnected(appCtx)) {
                 release(appCtx, "xm6_connected")
             }
@@ -188,6 +215,7 @@ internal object Xm4LowLatency {
     fun release(context: Context, reason: String = "auto_release") {
         if (Build.VERSION.SDK_INT < 33) return
         val appCtx = context.applicationContext
+        cancelAclTune(clearCooldown = true)
         cancelPromptNotification(appCtx)
         // Even a read-only StatusProvider.call promotes the GAME UID while the
         // caller is foreground. Stopping an absent service must never wake it.
@@ -203,13 +231,14 @@ internal object Xm4LowLatency {
     @RequiresApi(33)
     fun onXm4AclConnected(context: Context) {
         if (!hasBtConnect(context)) return
+        val appCtx = context.applicationContext
+        scheduleAclTune(appCtx, "acl", delayMs = ACL_TUNE_DELAY_MS, withFollowUp = true)
         val nowMs = SystemClock.elapsedRealtime()
         if (!shouldHandleAclBurst(nowMs, lastAclHandledMs)) {
             Log.d(TAG, "XM4 LE ACL burst debounced")
             return
         }
         lastAclHandledMs = nowMs
-        val appCtx = context.applicationContext
         val action = decideArmAction(
             helperInstalled = isHelperInstalled(appCtx),
             keeperRunning = isKeeperProcessRunning(appCtx),
@@ -244,10 +273,112 @@ internal object Xm4LowLatency {
         val appCtx = context.applicationContext
         mainHandler.postDelayed({
             if (!isXm4LeConnected(appCtx)) {
+                cancelAclTune(clearCooldown = true)
                 cancelPromptNotification(appCtx)
                 release(appCtx, "xm4_disconnected")
             }
         }, 1200L)
+    }
+
+    private fun closeAclGatt() {
+        mainHandler.removeCallbacks(stopAclGatt)
+        val old = activeAclGatt ?: return
+        activeAclGatt = null
+        runCatching { old.close() }
+    }
+
+    private fun cancelAclTune(clearCooldown: Boolean) {
+        mainHandler.post {
+            for (task in pendingAclTasks) mainHandler.removeCallbacks(task)
+            pendingAclTasks.clear()
+            closeAclGatt()
+            if (clearCooldown) lastAclTunedAt.clear()
+        }
+    }
+
+    /**
+     * Moves connected WF-1000XM4 LE Audio buds from Android's 30.0 ms harmonic lock
+     * to exact 95.0 ms (latency=0) so the Partner->Agent inter-bud link can switch
+     * ANC/Ambient instantaneously even during 7.5 ms Low Latency streaming.
+     */
+    @RequiresApi(33)
+    @SuppressLint("MissingPermission")
+    fun scheduleAclTune(
+        context: Context,
+        reason: String,
+        delayMs: Long = ACL_TUNE_DELAY_MS,
+        withFollowUp: Boolean = false
+    ) {
+        if (Build.VERSION.SDK_INT < 33 || !hasBtConnect(context)) return
+        val appCtx = context.applicationContext
+        mainHandler.post {
+            if (reason == "acl" || reason == "replaced") {
+                for (task in pendingAclTasks) mainHandler.removeCallbacks(task)
+                pendingAclTasks.clear()
+            }
+            fun enqueuePass(passDelayMs: Long, passReason: String) {
+                lateinit var starter: Runnable
+                starter = Runnable {
+                    pendingAclTasks.remove(starter)
+                    val buds = bondedXm4LeBuds(appCtx).sortedBy { it.address.uppercase() }
+                    buds.forEachIndexed { idx, bud ->
+                        lateinit var budTask: Runnable
+                        budTask = Runnable {
+                            pendingAclTasks.remove(budTask)
+                            tuneSingleBud(appCtx, bud, passReason)
+                        }
+                        pendingAclTasks.add(budTask)
+                        mainHandler.postDelayed(budTask, idx * ACL_TUNE_SPACING_MS)
+                    }
+                }
+                pendingAclTasks.add(starter)
+                mainHandler.postDelayed(starter, passDelayMs)
+            }
+            enqueuePass(delayMs, reason)
+            if (withFollowUp) enqueuePass(ACL_TUNE_FOLLOWUP_DELAY_MS, "${reason}_followup")
+        }
+    }
+
+    @RequiresApi(33)
+    @SuppressLint("MissingPermission")
+    private fun tuneSingleBud(context: Context, bud: BluetoothDevice, reason: String) {
+        val audio = context.getSystemService(AudioManager::class.java)
+        val inNormal = audio == null || audio.mode == AudioManager.MODE_NORMAL
+        val now = SystemClock.elapsedRealtime()
+        val key = bud.address.uppercase()
+        if (!shouldTuneAcl(now, lastAclTunedAt[key] ?: 0L, inNormal)) return
+        val bm = context.getSystemService(BluetoothManager::class.java) ?: return
+        if (bm.getConnectionState(bud, BluetoothProfile.GATT) != BluetoothProfile.STATE_CONNECTED) return
+        closeAclGatt()
+        lastAclTunedAt[key] = now
+        val cb = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+                mainHandler.post {
+                    if (activeAclGatt !== g) return@post
+                    val modeOk = (context.getSystemService(AudioManager::class.java)?.mode
+                        ?: AudioManager.MODE_NORMAL) == AudioManager.MODE_NORMAL
+                    if (status != BluetoothGatt.GATT_SUCCESS || newState != BluetoothProfile.STATE_CONNECTED || !modeOk) {
+                        closeAclGatt()
+                        return@post
+                    }
+                    val sent = LeConnectionParams.requestExact(
+                        g,
+                        bud.address,
+                        XM4_ACL_INTERVAL_UNITS,
+                        XM4_ACL_LATENCY,
+                        XM4_ACL_SUPERVISION_UNITS,
+                        reason,
+                        TAG
+                    )
+                    mainHandler.removeCallbacks(stopAclGatt)
+                    if (sent) mainHandler.postDelayed(stopAclGatt, 1500L) else closeAclGatt()
+                }
+            }
+        }
+        activeAclGatt = runCatching {
+            bud.connectGatt(context, true, cb, BluetoothDevice.TRANSPORT_LE)
+        }.getOrNull()
+        if (activeAclGatt != null) mainHandler.postDelayed(stopAclGatt, 3000L)
     }
 
     private fun xm4MacList(context: Context): ArrayList<String> =

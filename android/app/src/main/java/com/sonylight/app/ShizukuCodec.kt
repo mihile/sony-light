@@ -569,6 +569,7 @@ internal object ShizukuCodec {
             }
             save75msPreferred(app, enable75ms)
             if (enable75ms) {
+                Xm4LowLatency.scheduleAclTune(app, "codec_75ms", delayMs = 1_500L)
                 if (ok || !Xm4LowLatency.isXm4LeConnected(app)) {
                     "OK:" + AppLocale.tr("7.5ms 왜곡 방지 코덱 적용됨 (48kHz · 192kbps)", "7.5ms anti-distortion codec applied (48kHz · 192kbps)", app)
                 } else {
